@@ -1,0 +1,2558 @@
+-- Glowing MaxDps - 1:1 Glowing Bars visual skin for MaxDps (Zero external libraries)
+
+local ADDON_NAME = ...
+
+local DEFAULTS = {
+    enabled         = true,
+    style           = "circling", -- "circling" | "clean" | "breathing" | "classic"
+    scale           = 1.45,       -- Glowing Bars GLOW_SCALE = 1.45
+    colorMode       = "smart",    -- "maxdps" | "smart"
+    startAnim       = true,       -- Play ProcStartAnim flash once on new button highlight
+    enemyTargetOnly = true,       -- Hide glows out of combat unless targeting a living enemy
+    shimmerOverlay  = false,      -- Layer diagonal shimmer sweep on top of any other glow style
+    missingBuffs    = true,       -- Show blue Glowing Bars-style reminders for missing self-buffs
+    rangeIndicator  = true,       -- Freeze & pulse red when current target is out of range
+}
+
+local VALID_STYLES = {
+    circling  = true,
+    clean     = true,
+    breathing = true,
+    classic   = true,
+    brackets  = true,
+    pixel     = true,
+    ring      = true,
+    solid     = true,
+    starburst = true,
+    shimmer   = true,
+}
+
+local VALID_COLOR_MODES = {
+    maxdps = true,
+    smart  = true,
+}
+
+-- Exact Glowing Bars art constants
+local GLOW_ALPHA         = 0.95
+local LOOP_ATLAS         = "UI-HUD-ActionBar-Proc-Loop-Flipbook"
+local CLEAN_ATLAS        = "rotationhelper_ants_flipbook"
+local BREATHING_TEX      = "Interface\\TargetingFrame\\UI-TargetingFrame-Stealable"
+local BORDER_TRIM        = 1 / 32
+local BORDER_SCALE       = 24 / 21
+local BORDER_OFFSET_X    = -1
+local BORDER_OFFSET_Y    = 1
+local CLASSIC_BORDER_TEX = "Interface\\SpellActivationOverlay\\IconAlert"
+local CLASSIC_COORDS     = { 0.0078125, 0.5078125, 0.27734375, 0.52734375 }
+local CLASSIC_ANTS_TEX   = "Interface\\SpellActivationOverlay\\IconAlertAnts"
+local CLASSIC_ANTS_SHEET = 256
+local CLASSIC_ANTS_CELL  = 48
+local CLASSIC_ANTS_CNT   = 22
+local CLASSIC_ANTS_STEP  = 0.017
+local CLASSIC_ANTS_SCALE = 0.85
+local CLASSIC_BASE_SCALE = 1.4
+local RING_ATLAS         = "gamepad-actionbar-circleslot-border-hover"
+local HALO_ATLAS         = "gamepad-hud-actionbar-casting-complete-glow"
+local STAR_TEX           = "Interface\\Cooldown\\star4"
+local WHITE_TEX          = "Interface\\Buttons\\WHITE8x8"
+local RING_BASE_SCALE    = 1.2
+local HALO_REL_SCALE     = 1.35
+
+-- Exact Glowing Bars STYLE_DEFAULTS palette
+local SMART_COLORS = {
+    proc     = { 1.00, 0.12, 0.08, 1.00 }, -- Red
+    cooldown = { 1.00, 1.00, 1.00, 1.00 }, -- White
+    debuff   = { 0.65, 0.30, 1.00, 1.00 }, -- Purple
+    buff     = { 0.20, 0.55, 1.00, 1.00 }, -- Blue
+    default  = { 1.00, 0.85, 0.20, 1.00 }, -- Gold
+}
+local OOR_COLOR = { 0.95, 0.16, 0.16 }
+
+local db = nil
+local allOverlays = {}
+local activeMap   = {} -- [overlay] = { button, id, overlayType, color, alpha, spellId, r, g, b, a }
+local hooked      = false
+local origGlow, origHideGlow, origDestroyAll, origGlowSpell = nil, nil, nil, nil
+local targetMaxDps = nil
+local currentNextSpellId = nil
+local lastNextButton = nil
+local lastNextTime   = 0
+
+local function Print(msg)
+    if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+        DEFAULT_CHAT_FRAME:AddMessage("|cffE5B842[Glowing MaxDps]|r " .. tostring(msg))
+    end
+end
+
+local function EnsureDB()
+    if type(_G.GlowingMaxDpsDB) ~= "table" then
+        _G.GlowingMaxDpsDB = {}
+    end
+    db = _G.GlowingMaxDpsDB
+    if db.enabled == nil then db.enabled = DEFAULTS.enabled end
+    if db.startAnim == nil then db.startAnim = DEFAULTS.startAnim end
+    if db.enemyTargetOnly == nil then db.enemyTargetOnly = DEFAULTS.enemyTargetOnly end
+    if db.shimmerOverlay == nil then db.shimmerOverlay = DEFAULTS.shimmerOverlay end
+    if db.missingBuffs == nil then db.missingBuffs = DEFAULTS.missingBuffs end
+    if db.rangeIndicator == nil then db.rangeIndicator = DEFAULTS.rangeIndicator end
+    if not VALID_STYLES[db.style] then db.style = DEFAULTS.style end
+    if not VALID_COLOR_MODES[db.colorMode] then db.colorMode = DEFAULTS.colorMode end
+    local sc = tonumber(db.scale)
+    if not sc or sc < 0.8 or sc > 2.0 then sc = DEFAULTS.scale end
+    db.scale = sc
+    return db
+end
+
+local function FindMaxDps()
+    local ls = rawget(_G, "LibStub")
+    if ls then
+        local okAce, ace = pcall(ls, "AceAddon-3.0", true)
+        if okAce and ace and ace.GetAddon then
+            local okAdd, addon = pcall(ace.GetAddon, ace, "MaxDps", true)
+            if okAdd and type(addon) == "table" then
+                return addon
+            end
+        end
+    end
+    local g = rawget(_G, "MaxDps")
+    if type(g) == "table" then return g end
+    return nil
+end
+
+local function ResolveSpellId(button, id)
+    if type(id) == "number" then return id end
+    if id == "next" and type(currentNextSpellId) == "number" then
+        return currentNextSpellId
+    end
+    if button and button.action and GetActionInfo then
+        local ok, aType, aId = pcall(GetActionInfo, button.action)
+        if ok and aType == "spell" and type(aId) == "number" then
+            return aId
+        end
+    end
+    return nil
+end
+
+local function IsSpellProcced(spellId)
+    if type(spellId) ~= "number" then return false end
+    if C_SpellActivationOverlay and C_SpellActivationOverlay.IsSpellOverlayed then
+        local ok, res = pcall(C_SpellActivationOverlay.IsSpellOverlayed, spellId)
+        if ok and res == true then return true end
+    end
+    local fn = rawget(_G, "IsSpellOverlayed")
+    if type(fn) == "function" then
+        local ok, res = pcall(fn, spellId)
+        if ok and res == true then return true end
+    end
+    return false
+end
+
+local function GetBaseCooldownMs(spellId)
+    if type(spellId) ~= "number" then return 0 end
+    if C_Spell and C_Spell.GetSpellBaseCooldown then
+        local ok, ms = pcall(C_Spell.GetSpellBaseCooldown, spellId)
+        if ok and type(ms) == "number" then return ms end
+    end
+    local fn = rawget(_G, "GetSpellBaseCooldown")
+    if type(fn) == "function" then
+        local ok, ms = pcall(fn, spellId)
+        if ok and type(ms) == "number" then return ms end
+    end
+    return 0
+end
+
+local function IsHarmful(spellId)
+    if type(spellId) ~= "number" then return false end
+    if C_Spell and C_Spell.IsSpellHarmful then
+        local ok, res = pcall(C_Spell.IsSpellHarmful, spellId)
+        if ok and res ~= nil then return res == true end
+    end
+    local fn = rawget(_G, "IsHarmfulSpell")
+    if type(fn) == "function" then
+        local ok, res = pcall(fn, spellId)
+        if ok and res ~= nil then return res == true end
+    end
+    return false
+end
+
+local function IsHelpful(spellId)
+    if type(spellId) ~= "number" then return false end
+    if C_Spell and C_Spell.IsSpellHelpful then
+        local ok, res = pcall(C_Spell.IsSpellHelpful, spellId)
+        if ok and res ~= nil then return res == true end
+    end
+    local fn = rawget(_G, "IsHelpfulSpell")
+    if type(fn) == "function" then
+        local ok, res = pcall(fn, spellId)
+        if ok and res ~= nil then return res == true end
+    end
+    return false
+end
+
+local function IsTrackedDotOrDebuff(maxDps, spellId)
+    if not spellId or not maxDps then return false end
+    if type(maxDps.DOTS) == "table" and maxDps.DOTS[spellId] then
+        return true
+    end
+    if not IsHarmful(spellId) then return false end
+    local entry = (type(maxDps.spellDurations) == "table" and maxDps.spellDurations[spellId])
+        or (type(maxDps.SpellDurations) == "table" and maxDps.SpellDurations[spellId])
+    if type(entry) == "table" then
+        return (tonumber(entry.duration) or 0) >= 6
+    elseif type(entry) == "number" then
+        return entry >= 6
+    end
+    return false
+end
+
+local function ResolveColor(maxDps, overlayType, color, alpha, spellId)
+    local cfg = EnsureDB()
+
+    if cfg.colorMode == "smart" then
+        local c = SMART_COLORS.default
+        if IsSpellProcced(spellId) then
+            c = SMART_COLORS.proc
+        elseif overlayType == "cooldown" or GetBaseCooldownMs(spellId) >= 20000 then
+            c = SMART_COLORS.cooldown
+        elseif IsTrackedDotOrDebuff(maxDps, spellId) then
+            c = SMART_COLORS.debuff
+        elseif spellId and (
+            (maxDps and type(maxDps.SHORT_BUFFS) == "table" and maxDps.SHORT_BUFFS[spellId]) or
+            (IsHelpful(spellId) and not IsHarmful(spellId))
+        ) then
+            c = SMART_COLORS.buff
+        end
+        return c[1], c[2], c[3], GLOW_ALPHA
+    end
+
+    -- "maxdps" mode: follow MaxDps's own colors
+    if type(color) == "table" then
+        local a = (type(alpha) == "number") and alpha or color.a or GLOW_ALPHA
+        return color.r or 1, color.g or 0.85, color.b or 0.2, a
+    end
+    local g = maxDps and maxDps.db and maxDps.db.global
+    if g then
+        if overlayType == "cooldown" and type(g.cooldownColor) == "table" then
+            local c = g.cooldownColor
+            return c.r or 1, c.g or 0.85, c.b or 0.2, (type(alpha) == "number") and alpha or c.a or GLOW_ALPHA
+        elseif type(g.highlightColor) == "table" then
+            local c = g.highlightColor
+            return c.r or 1, c.g or 0.85, c.b or 0.2, (type(alpha) == "number") and alpha or c.a or GLOW_ALPHA
+        end
+    end
+    return 1, 0.85, 0.2, (type(alpha) == "number") and alpha or GLOW_ALPHA
+end
+
+local function ApplyStyleGeometry(overlay, button, style, scale)
+    local bw = (button and button.GetWidth and button:GetWidth()) or 36
+    local bh = (button and button.GetHeight and button:GetHeight()) or 36
+    if bw <= 0 then bw = 36 end
+    if bh <= 0 then bh = 36 end
+    local relScale = scale / DEFAULTS.scale
+
+    overlay:ClearAllPoints()
+    if style == "breathing" then
+        local mult = BORDER_SCALE * relScale
+        overlay:SetSize(bw * mult, bh * mult)
+        local anchor = (button and button.icon) or button
+        overlay:SetPoint("CENTER", anchor, "CENTER", BORDER_OFFSET_X, BORDER_OFFSET_Y)
+    elseif style == "classic" then
+        local mult = CLASSIC_BASE_SCALE * relScale
+        overlay:SetSize(bw * mult, bh * mult)
+        overlay:SetPoint("CENTER", button, "CENTER", 0, 0)
+        local layer = overlay.layers and overlay.layers.classic
+        if layer and layer.ants then
+            layer.ants:SetSize(bw * mult * CLASSIC_ANTS_SCALE, bh * mult * CLASSIC_ANTS_SCALE)
+        end
+    elseif style == "ring" then
+        local mult = RING_BASE_SCALE * relScale
+        local rw, rh = bw * mult, bh * mult
+        overlay:SetSize(rw, rh)
+        overlay:SetPoint("CENTER", button, "CENTER", 0, 0)
+        local layer = overlay.layers and overlay.layers.ring
+        if layer and layer.halo then
+            layer.halo:SetSize(rw * HALO_REL_SCALE, rh * HALO_REL_SCALE)
+        end
+    elseif style == "brackets" then
+        local mult = 1.08 * relScale
+        local w, h = bw * mult, bh * mult
+        overlay:SetSize(w, h)
+        overlay:SetPoint("CENTER", button, "CENTER", 0, 0)
+        local layer = overlay.layers and overlay.layers.brackets
+        if layer and layer.hBars and layer.vBars then
+            local armW = math.max(6, math.floor(w * 0.28 + 0.5))
+            local armH = math.max(6, math.floor(h * 0.28 + 0.5))
+            for i = 1, #layer.hBars do
+                layer.hBars[i]:SetSize(armW, 2)
+            end
+            for i = 1, #layer.vBars do
+                layer.vBars[i]:SetSize(2, armH)
+            end
+        end
+    elseif style == "pixel" then
+        local mult = 1.04 * relScale
+        local w, h = bw * mult, bh * mult
+        overlay:SetSize(w, h)
+        overlay:SetPoint("CENTER", button, "CENTER", 0, 0)
+        local layer = overlay.layers and overlay.layers.pixel
+        if layer then
+            layer._w = w
+            layer._h = h
+        end
+    elseif style == "solid" or style == "shimmer" then
+        local mult = 1.04 * relScale
+        local w, h = bw * mult, bh * mult
+        overlay:SetSize(w, h)
+        overlay:SetPoint("CENTER", button, "CENTER", 0, 0)
+        local layer = overlay.layers and overlay.layers[style]
+        if layer and layer.sheen then
+            layer.sheen:SetSize(w * 0.55, h * 2.2)
+            if layer.sweepAnim then
+                layer.sweepAnim:SetOffset(w * 1.9, 0)
+            end
+        end
+    elseif style == "starburst" then
+        local mult = 1.55 * relScale
+        overlay:SetSize(bw * mult, bh * mult)
+        overlay:SetPoint("CENTER", button, "CENTER", 0, 0)
+    else
+        overlay:SetSize(bw * scale, bh * scale)
+        overlay:SetPoint("CENTER", button, "CENTER", 0, 0)
+    end
+end
+
+-- 1:1 Glowing Bars "circling" (ActionButtonSpellAlertTemplate)
+local function BuildCirclingLayer(overlay)
+    local ok, alert = pcall(CreateFrame, "Frame", nil, overlay, "ActionButtonSpellAlertTemplate")
+    if not ok or not alert or not alert.ProcStartAnim or not alert.ProcLoop then
+        return nil
+    end
+    alert:SetAllPoints(overlay)
+    if alert.ProcAltGlow then
+        alert.ProcAltGlow:Hide()
+    end
+    alert:SetScript("OnHide", function(self)
+        if self.ProcStartAnim then self.ProcStartAnim:Stop() end
+        if self.ProcLoop then self.ProcLoop:Stop() end
+    end)
+    alert.isAlert = true
+    alert.parts = { alert.ProcStartFlipbook, alert.ProcLoopFlipbook }
+    alert:Hide()
+    return alert
+end
+
+local function StartCirclingAlert(alert, playStartAnim)
+    if not alert or not alert.isAlert then return end
+    if playStartAnim and alert.ProcStartAnim then
+        if alert.ProcLoop then alert.ProcLoop:Stop() end
+        if alert.ProcStartAnim then alert.ProcStartAnim:Stop() end
+        if alert.ProcStartFlipbook then
+            alert.ProcStartFlipbook:SetShown(true)
+        end
+        if alert.ProcLoopFlipbook then
+            alert.ProcLoopFlipbook:SetAtlas(LOOP_ATLAS)
+            alert.ProcLoopFlipbook:SetAlpha(0)
+        end
+        alert.ProcStartAnim:Play()
+    else
+        if alert.ProcStartAnim then alert.ProcStartAnim:Stop() end
+        if alert.ProcStartFlipbook then
+            alert.ProcStartFlipbook:SetShown(false)
+        end
+        if alert.ProcLoopFlipbook then
+            alert.ProcLoopFlipbook:SetAtlas(LOOP_ATLAS)
+            alert.ProcLoopFlipbook:SetAlpha(1)
+            alert.ProcLoopFlipbook:Show()
+        end
+        if alert.ProcLoop and not alert.ProcLoop:IsPlaying() then
+            alert.ProcLoop:Play()
+        end
+    end
+end
+
+-- 1:1 Glowing Bars "clean" (rotationhelper_ants_flipbook)
+local function BuildCleanLayer(overlay)
+    local f = CreateFrame("Frame", nil, overlay)
+    f:SetAllPoints(overlay)
+    local tex = f:CreateTexture(nil, "OVERLAY")
+    tex:SetAllPoints(f)
+    if tex.SetAtlas then
+        tex:SetAtlas(CLEAN_ATLAS, false, nil, true)
+    end
+    tex:SetDesaturated(true)
+
+    local group = f:CreateAnimationGroup()
+    local fb = group and group:CreateAnimation("FlipBook")
+    if group and fb then
+        fb:SetTarget(tex)
+        fb:SetFlipBookRows(6)
+        fb:SetFlipBookColumns(5)
+        fb:SetFlipBookFrames(30)
+        fb:SetFlipBookFrameWidth(0)
+        fb:SetFlipBookFrameHeight(0)
+        fb:SetDuration(1.0)
+        group:SetLooping("REPEAT")
+        f:SetScript("OnShow", function() group:Play() end)
+        f:SetScript("OnHide", function() group:Stop() end)
+    end
+    f.parts = { tex }
+    f.group = group
+    f:Hide()
+    return f
+end
+
+-- 1:1 Glowing Bars "breathingClean" (UI-TargetingFrame-Stealable)
+local function BuildBreathingLayer(overlay)
+    local f = CreateFrame("Frame", nil, overlay)
+    f:SetAllPoints(overlay)
+    local tex = f:CreateTexture(nil, "OVERLAY")
+    tex:SetAllPoints(f)
+    tex:SetTexture(BREATHING_TEX)
+    tex:SetTexCoord(BORDER_TRIM, 1 - BORDER_TRIM, BORDER_TRIM, 1 - BORDER_TRIM)
+    tex:SetBlendMode("ADD")
+    tex:SetDesaturated(true)
+    if tex.SetSnapToPixelGrid then tex:SetSnapToPixelGrid(false) end
+    if tex.SetTexelSnappingBias then tex:SetTexelSnappingBias(0) end
+
+    local group = f:CreateAnimationGroup()
+    if group then
+        local outA = group:CreateAnimation("Alpha")
+        outA:SetOrder(1)
+        outA:SetTarget(tex)
+        outA:SetFromAlpha(1.0)
+        outA:SetToAlpha(0.45)
+        outA:SetDuration(0.5)
+        outA:SetSmoothing("IN_OUT")
+
+        local inA = group:CreateAnimation("Alpha")
+        inA:SetOrder(2)
+        inA:SetTarget(tex)
+        inA:SetFromAlpha(0.45)
+        inA:SetToAlpha(1.0)
+        inA:SetDuration(0.5)
+        inA:SetSmoothing("IN_OUT")
+
+        group:SetLooping("REPEAT")
+        f:SetScript("OnShow", function() group:Play() end)
+        f:SetScript("OnHide", function() group:Stop() end)
+    end
+    f.parts = { tex }
+    f.group = group
+    f:Hide()
+    return f
+end
+
+-- 1:1 Glowing Bars "circlingClassic" (IconAlert soft square + IconAlertAnts 48px cell march)
+local function BuildClassicLayer(overlay)
+    local f = CreateFrame("Frame", nil, overlay)
+    f:SetAllPoints(overlay)
+
+    local border = f:CreateTexture(nil, "OVERLAY")
+    border:SetTexture(CLASSIC_BORDER_TEX)
+    border:SetTexCoord(unpack(CLASSIC_COORDS))
+    border:SetBlendMode("ADD")
+    border:SetDesaturated(true)
+    border:SetAllPoints(f)
+
+    local ants = f:CreateTexture(nil, "OVERLAY")
+    ants:SetTexture(CLASSIC_ANTS_TEX)
+    ants:SetBlendMode("ADD")
+    ants:SetDesaturated(true)
+    ants:SetPoint("CENTER", f, "CENTER", 0, 0)
+
+    local columns = math.floor(CLASSIC_ANTS_SHEET / CLASSIC_ANTS_CELL)
+    local cell = CLASSIC_ANTS_CELL / CLASSIC_ANTS_SHEET
+    local step, carried = 0, 0
+    local function draw()
+        local left = (step % columns) * cell
+        local top  = math.floor(step / columns) * cell
+        ants:SetTexCoord(left, left + cell, top, top + cell)
+    end
+    draw()
+    f:SetScript("OnUpdate", function(self, elapsed)
+        if self._gmdPaused then return end
+        carried = carried + elapsed
+        if carried < CLASSIC_ANTS_STEP then return end
+        local advance = math.floor(carried / CLASSIC_ANTS_STEP)
+        carried = carried - advance * CLASSIC_ANTS_STEP
+        step = (step + advance) % CLASSIC_ANTS_CNT
+        draw()
+    end)
+
+    f.ants = ants
+    f.parts = { border, ants }
+    f:Hide()
+    return f
+end
+
+-- Helper: crisp 4-edge WHITE8x8 border inside parent frame
+local function CreateEdgeBorder(parent, thickness, alphaMult)
+    local top = parent:CreateTexture(nil, "OVERLAY")
+    top:SetTexture(WHITE_TEX)
+    top:SetHeight(thickness)
+    top:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
+    top:SetPoint("TOPRIGHT", parent, "TOPRIGHT", 0, 0)
+
+    local bot = parent:CreateTexture(nil, "OVERLAY")
+    bot:SetTexture(WHITE_TEX)
+    bot:SetHeight(thickness)
+    bot:SetPoint("BOTTOMLEFT", parent, "BOTTOMLEFT", 0, 0)
+    bot:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", 0, 0)
+
+    local left = parent:CreateTexture(nil, "OVERLAY")
+    left:SetTexture(WHITE_TEX)
+    left:SetWidth(thickness)
+    left:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
+    left:SetPoint("BOTTOMLEFT", parent, "BOTTOMLEFT", 0, 0)
+
+    local right = parent:CreateTexture(nil, "OVERLAY")
+    right:SetTexture(WHITE_TEX)
+    right:SetWidth(thickness)
+    right:SetPoint("TOPRIGHT", parent, "TOPRIGHT", 0, 0)
+    right:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", 0, 0)
+
+    if alphaMult then
+        top._gmdAlphaMult = alphaMult
+        bot._gmdAlphaMult = alphaMult
+        left._gmdAlphaMult = alphaMult
+        right._gmdAlphaMult = alphaMult
+    end
+    return top, bot, left, right
+end
+
+-- New Style 1: Corner Brackets ("brackets") - 4 minimal L-corners with subtle GPU scale+alpha breathing
+local function BuildBracketsLayer(overlay)
+    local f = CreateFrame("Frame", nil, overlay)
+    f:SetAllPoints(overlay)
+
+    local hBars, vBars, parts = {}, {}, {}
+    local corners = { "TOPLEFT", "TOPRIGHT", "BOTTOMLEFT", "BOTTOMRIGHT" }
+    for i = 1, 4 do
+        local pt = corners[i]
+        local h = f:CreateTexture(nil, "OVERLAY")
+        h:SetTexture(WHITE_TEX)
+        h:SetSize(10, 2)
+        h:SetPoint(pt, f, pt, 0, 0)
+        hBars[i] = h
+        parts[#parts + 1] = h
+
+        local v = f:CreateTexture(nil, "OVERLAY")
+        v:SetTexture(WHITE_TEX)
+        v:SetSize(2, 10)
+        v:SetPoint(pt, f, pt, 0, 0)
+        vBars[i] = v
+        parts[#parts + 1] = v
+    end
+
+    local group = f:CreateAnimationGroup()
+    if group then
+        local sOut = group:CreateAnimation("Scale")
+        sOut:SetOrder(1)
+        if sOut.SetScaleFrom then
+            sOut:SetScaleFrom(1.0, 1.0)
+            sOut:SetScaleTo(1.09, 1.09)
+        else
+            sOut:SetScale(1.09, 1.09)
+        end
+        sOut:SetDuration(0.55)
+        sOut:SetSmoothing("IN_OUT")
+
+        local aOut = group:CreateAnimation("Alpha")
+        aOut:SetOrder(1)
+        aOut:SetFromAlpha(1.0)
+        aOut:SetToAlpha(0.72)
+        aOut:SetDuration(0.55)
+        aOut:SetSmoothing("IN_OUT")
+
+        local sIn = group:CreateAnimation("Scale")
+        sIn:SetOrder(2)
+        if sIn.SetScaleFrom then
+            sIn:SetScaleFrom(1.09, 1.09)
+            sIn:SetScaleTo(1.0, 1.0)
+        else
+            sIn:SetScale(1 / 1.09, 1 / 1.09)
+        end
+        sIn:SetDuration(0.55)
+        sIn:SetSmoothing("IN_OUT")
+
+        local aIn = group:CreateAnimation("Alpha")
+        aIn:SetOrder(2)
+        aIn:SetFromAlpha(0.72)
+        aIn:SetToAlpha(1.0)
+        aIn:SetDuration(0.55)
+        aIn:SetSmoothing("IN_OUT")
+
+        group:SetLooping("REPEAT")
+        f:SetScript("OnShow", function() group:Play() end)
+        f:SetScript("OnHide", function() group:Stop() end)
+    end
+
+    f.hBars = hBars
+    f.vBars = vBars
+    f.parts = parts
+    f.group = group
+    f:Hide()
+    return f
+end
+
+-- New Style 2: Pixel Runner ("pixel") - crisp dim 1px base + 8 orbiting bright dashes (zero per-frame alloc)
+local function BuildPixelLayer(overlay)
+    local f = CreateFrame("Frame", nil, overlay)
+    f:SetAllPoints(overlay)
+
+    local tB, bB, lB, rB = CreateEdgeBorder(f, 1, 0.28)
+    local parts = { tB, bB, lB, rB }
+    local segs = {}
+    local segCount = 8
+    for i = 1, segCount do
+        local s = f:CreateTexture(nil, "OVERLAY")
+        s:SetTexture(WHITE_TEX)
+        s:SetSize(8, 2)
+        segs[i] = s
+        parts[#parts + 1] = s
+    end
+
+    local phase = 0
+    local thick = 2
+    f._w = 38
+    f._h = 38
+    f:SetScript("OnUpdate", function(self, elapsed)
+        if self._gmdPaused then return end
+        phase = (phase + elapsed * 0.55) % 1
+        local w = self._w or 38
+        local h = self._h or 38
+        local perim = 2 * (w + h)
+        if perim <= 0 then return end
+        local dashLen = math.max(5, math.floor(math.min(w, h) * 0.24 + 0.5))
+        for i = 1, segCount do
+            local d = ((phase + (i - 1) / segCount) % 1) * perim
+            local seg = segs[i]
+            seg:ClearAllPoints()
+            if d < w then
+                local len = math.min(dashLen, w - d)
+                seg:SetSize(math.max(1, len), thick)
+                seg:SetPoint("TOPLEFT", self, "TOPLEFT", d, 0)
+            elseif d < w + h then
+                local dy = d - w
+                local len = math.min(dashLen, h - dy)
+                seg:SetSize(thick, math.max(1, len))
+                seg:SetPoint("TOPRIGHT", self, "TOPRIGHT", 0, -dy)
+            elseif d < 2 * w + h then
+                local dx = d - (w + h)
+                local len = math.min(dashLen, w - dx)
+                seg:SetSize(math.max(1, len), thick)
+                seg:SetPoint("BOTTOMRIGHT", self, "BOTTOMRIGHT", -dx, 0)
+            else
+                local dy = d - (2 * w + h)
+                local len = math.min(dashLen, h - dy)
+                seg:SetSize(thick, math.max(1, len))
+                seg:SetPoint("BOTTOMLEFT", self, "BOTTOMLEFT", 0, dy)
+            end
+        end
+    end)
+
+    f.parts = parts
+    f:Hide()
+    return f
+end
+
+-- New Style 3: Round Ring ("ring") - native Blizzard round button border + halo breathing
+local function BuildRingLayer(overlay)
+    local f = CreateFrame("Frame", nil, overlay)
+    f:SetAllPoints(overlay)
+
+    local halo = f:CreateTexture(nil, "ARTWORK")
+    halo:SetPoint("CENTER", f, "CENTER", 0, 0)
+    halo:SetSize(48, 48)
+    if halo.SetAtlas then
+        halo:SetAtlas(HALO_ATLAS, false, nil, true)
+    else
+        halo:SetTexture(STAR_TEX)
+    end
+    halo:SetBlendMode("ADD")
+    halo:SetDesaturated(true)
+    halo._gmdAlphaMult = 0.72
+
+    local ring = f:CreateTexture(nil, "OVERLAY")
+    ring:SetAllPoints(f)
+    if ring.SetAtlas then
+        ring:SetAtlas(RING_ATLAS, false, nil, true)
+    else
+        ring:SetTexture(BREATHING_TEX)
+    end
+    ring:SetBlendMode("ADD")
+    ring:SetDesaturated(true)
+
+    local group = f:CreateAnimationGroup()
+    if group then
+        local outA = group:CreateAnimation("Alpha")
+        outA:SetOrder(1)
+        outA:SetFromAlpha(1.0)
+        outA:SetToAlpha(0.45)
+        outA:SetDuration(0.5)
+        outA:SetSmoothing("IN_OUT")
+
+        local inA = group:CreateAnimation("Alpha")
+        inA:SetOrder(2)
+        inA:SetFromAlpha(0.45)
+        inA:SetToAlpha(1.0)
+        inA:SetDuration(0.5)
+        inA:SetSmoothing("IN_OUT")
+
+        group:SetLooping("REPEAT")
+        f:SetScript("OnShow", function() group:Play() end)
+        f:SetScript("OnHide", function() group:Stop() end)
+    end
+
+    f.halo = halo
+    f.parts = { halo, ring }
+    f.group = group
+    f:Hide()
+    return f
+end
+
+-- New Style 4: Solid Pulse Frame ("solid") - clean crisp 2px border with gentle alpha pulse
+local function BuildSolidLayer(overlay)
+    local f = CreateFrame("Frame", nil, overlay)
+    f:SetAllPoints(overlay)
+
+    local tB, bB, lB, rB = CreateEdgeBorder(f, 2, 1.0)
+
+    local group = f:CreateAnimationGroup()
+    if group then
+        local outA = group:CreateAnimation("Alpha")
+        outA:SetOrder(1)
+        outA:SetFromAlpha(1.0)
+        outA:SetToAlpha(0.55)
+        outA:SetDuration(0.75)
+        outA:SetSmoothing("IN_OUT")
+
+        local inA = group:CreateAnimation("Alpha")
+        inA:SetOrder(2)
+        inA:SetFromAlpha(0.55)
+        inA:SetToAlpha(1.0)
+        inA:SetDuration(0.75)
+        inA:SetSmoothing("IN_OUT")
+
+        group:SetLooping("REPEAT")
+        f:SetScript("OnShow", function() group:Play() end)
+        f:SetScript("OnHide", function() group:Stop() end)
+    end
+
+    f.parts = { tB, bB, lB, rB }
+    f.group = group
+    f:Hide()
+    return f
+end
+
+-- New Style 5: Starburst ("starburst") - dual counter-rotating soft star4 halos
+local function BuildStarburstLayer(overlay)
+    local f = CreateFrame("Frame", nil, overlay)
+    f:SetAllPoints(overlay)
+
+    local s1 = f:CreateTexture(nil, "OVERLAY")
+    s1:SetAllPoints(f)
+    s1:SetTexture(STAR_TEX)
+    s1:SetBlendMode("ADD")
+    s1:SetDesaturated(true)
+    s1._gmdAlphaMult = 0.85
+
+    local s2 = f:CreateTexture(nil, "OVERLAY")
+    s2:SetAllPoints(f)
+    s2:SetTexture(STAR_TEX)
+    s2:SetBlendMode("ADD")
+    s2:SetDesaturated(true)
+    s2._gmdAlphaMult = 0.65
+
+    local group = f:CreateAnimationGroup()
+    if group then
+        local r1 = group:CreateAnimation("Rotation")
+        r1:SetTarget(s1)
+        r1:SetDegrees(-360)
+        r1:SetDuration(6.0)
+
+        local r2 = group:CreateAnimation("Rotation")
+        r2:SetTarget(s2)
+        r2:SetDegrees(360)
+        r2:SetDuration(9.0)
+
+        local aOut = group:CreateAnimation("Alpha")
+        aOut:SetOrder(1)
+        aOut:SetFromAlpha(0.95)
+        aOut:SetToAlpha(0.55)
+        aOut:SetDuration(1.0)
+        aOut:SetSmoothing("IN_OUT")
+
+        local aIn = group:CreateAnimation("Alpha")
+        aIn:SetOrder(2)
+        aIn:SetFromAlpha(0.55)
+        aIn:SetToAlpha(0.95)
+        aIn:SetDuration(1.0)
+        aIn:SetSmoothing("IN_OUT")
+
+        group:SetLooping("REPEAT")
+        f:SetScript("OnShow", function() group:Play() end)
+        f:SetScript("OnHide", function() group:Stop() end)
+    end
+
+    f.parts = { s1, s2 }
+    f.group = group
+    f:Hide()
+    return f
+end
+
+-- New Style 6: Card Shimmer ("shimmer") - crisp 1.5px border + diagonal light sheen sweeping across
+local function BuildShimmerLayer(overlay)
+    local f = CreateFrame("Frame", nil, overlay)
+    f:SetAllPoints(overlay)
+
+    local tB, bB, lB, rB = CreateEdgeBorder(f, 1.5, 0.88)
+
+    local clip = CreateFrame("Frame", nil, f)
+    clip:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -1)
+    clip:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -1, 1)
+    if clip.SetClipsChildren then
+        clip:SetClipsChildren(true)
+    end
+
+    local sheen = clip:CreateTexture(nil, "OVERLAY")
+    sheen:SetTexture(STAR_TEX)
+    sheen:SetBlendMode("ADD")
+    sheen:SetDesaturated(true)
+    sheen:SetSize(22, 82)
+    sheen:SetPoint("CENTER", clip, "LEFT", -18, 0)
+    if sheen.SetRotation then
+        sheen:SetRotation(-0.45)
+    end
+    sheen._gmdAlphaMult = 0.85
+
+    local group = clip:CreateAnimationGroup()
+    local sweep = nil
+    if group then
+        sweep = group:CreateAnimation("Translation")
+        sweep:SetTarget(sheen)
+        sweep:SetOrder(1)
+        sweep:SetOffset(76, 0)
+        sweep:SetDuration(0.65)
+        sweep:SetSmoothing("IN_OUT")
+
+        local aIn = group:CreateAnimation("Alpha")
+        aIn:SetTarget(sheen)
+        aIn:SetOrder(1)
+        aIn:SetFromAlpha(0.0)
+        aIn:SetToAlpha(0.95)
+        aIn:SetDuration(0.28)
+
+        local aOut = group:CreateAnimation("Alpha")
+        aOut:SetTarget(sheen)
+        aOut:SetOrder(1)
+        aOut:SetStartDelay(0.28)
+        aOut:SetFromAlpha(0.95)
+        aOut:SetToAlpha(0.0)
+        aOut:SetDuration(0.37)
+
+        local pause = group:CreateAnimation("Alpha")
+        pause:SetTarget(sheen)
+        pause:SetOrder(2)
+        pause:SetFromAlpha(0.0)
+        pause:SetToAlpha(0.0)
+        pause:SetDuration(0.95)
+
+        group:SetLooping("REPEAT")
+        f:SetScript("OnShow", function() group:Play() end)
+        f:SetScript("OnHide", function() group:Stop() end)
+    end
+
+    f.sheen = sheen
+    f.sweepAnim = sweep
+    f.parts = { tB, bB, lB, rB, sheen }
+    f.group = group
+    f:Hide()
+    return f
+end
+
+local STYLE_BUILDERS = {
+    circling  = BuildCirclingLayer,
+    clean     = BuildCleanLayer,
+    breathing = BuildBreathingLayer,
+    classic   = BuildClassicLayer,
+    brackets  = BuildBracketsLayer,
+    pixel     = BuildPixelLayer,
+    ring      = BuildRingLayer,
+    solid     = BuildSolidLayer,
+    starburst = BuildStarburstLayer,
+    shimmer   = BuildShimmerLayer,
+}
+
+local function ApplyLayerColor(layer, r, g, b, a)
+    if layer.isAlert then
+        for _, tex in ipairs(layer.parts) do
+            if tex then
+                tex:SetDesaturated(true)
+                tex:SetVertexColor(r, g, b)
+            end
+        end
+    else
+        local baseA = a or GLOW_ALPHA
+        for _, tex in ipairs(layer.parts) do
+            if tex then
+                tex:SetDesaturated(true)
+                local mult = tex._gmdAlphaMult or 1
+                tex:SetVertexColor(r, g, b, baseA * mult)
+            end
+        end
+    end
+end
+
+local function GetOrCreateStyleLayer(overlay, style)
+    if not overlay.layers then overlay.layers = {} end
+    if overlay.layers[style] then return overlay.layers[style] end
+    local builder = STYLE_BUILDERS[style] or BuildCleanLayer
+    local layer = builder(overlay)
+    if not layer and style == "circling" then
+        layer = overlay.layers.clean or BuildCleanLayer(overlay)
+        overlay.layers.clean = layer
+    end
+    overlay.layers[style] = layer
+    return layer
+end
+
+local function GetOrCreateOverlay(button, id)
+    if not button._gmdOverlays then
+        button._gmdOverlays = {}
+    end
+    local key = (id ~= nil) and id or "_default"
+    local overlay = button._gmdOverlays[key]
+    if overlay then return overlay end
+
+    overlay = CreateFrame("Frame", nil, button)
+    local strata = (button and button.GetFrameStrata and button:GetFrameStrata()) or "HIGH"
+    overlay:SetFrameStrata(strata)
+    local baseLevel = (button.GetFrameLevel and button:GetFrameLevel()) or 1
+    overlay:SetFrameLevel(baseLevel + 8)
+    overlay.layers = {}
+    overlay:Hide()
+
+    button._gmdOverlays[key] = overlay
+    allOverlays[#allOverlays + 1] = overlay
+    return overlay
+end
+
+-- Mixable Shimmer Sweep Overlay: clipped directly to button icon so it works cleanly with any style/scale
+local function BuildShimmerFx(overlay, button)
+    local clip = CreateFrame("Frame", nil, overlay)
+    clip:SetPoint("TOPLEFT", button, "TOPLEFT", 2, -2)
+    clip:SetPoint("BOTTOMRIGHT", button, "BOTTOMRIGHT", -2, 2)
+    clip:SetFrameLevel(((overlay.GetFrameLevel and overlay:GetFrameLevel()) or 1) + 1)
+    if clip.SetClipsChildren then
+        clip:SetClipsChildren(true)
+    end
+
+    local sheen = clip:CreateTexture(nil, "OVERLAY")
+    sheen:SetTexture(STAR_TEX)
+    sheen:SetBlendMode("ADD")
+    sheen:SetDesaturated(true)
+    sheen:SetSize(22, 82)
+    sheen:SetPoint("CENTER", clip, "LEFT", -18, 0)
+    if sheen.SetRotation then
+        sheen:SetRotation(-0.45)
+    end
+    sheen._gmdAlphaMult = 0.85
+
+    local group = clip:CreateAnimationGroup()
+    local sweep = nil
+    if group then
+        sweep = group:CreateAnimation("Translation")
+        sweep:SetTarget(sheen)
+        sweep:SetOrder(1)
+        sweep:SetOffset(76, 0)
+        sweep:SetDuration(0.65)
+        sweep:SetSmoothing("IN_OUT")
+
+        local aIn = group:CreateAnimation("Alpha")
+        aIn:SetTarget(sheen)
+        aIn:SetOrder(1)
+        aIn:SetFromAlpha(0.0)
+        aIn:SetToAlpha(0.95)
+        aIn:SetDuration(0.28)
+
+        local aOut = group:CreateAnimation("Alpha")
+        aOut:SetTarget(sheen)
+        aOut:SetOrder(1)
+        aOut:SetStartDelay(0.28)
+        aOut:SetFromAlpha(0.95)
+        aOut:SetToAlpha(0.0)
+        aOut:SetDuration(0.37)
+
+        local pause = group:CreateAnimation("Alpha")
+        pause:SetTarget(sheen)
+        pause:SetOrder(2)
+        pause:SetFromAlpha(0.0)
+        pause:SetToAlpha(0.0)
+        pause:SetDuration(0.95)
+
+        group:SetLooping("REPEAT")
+        clip:SetScript("OnShow", function() group:Play() end)
+        clip:SetScript("OnHide", function() group:Stop() end)
+    end
+
+    clip.sheen = sheen
+    clip.sweepAnim = sweep
+    clip.group = group
+    clip:Hide()
+    return clip
+end
+
+local IsOverlayOutOfRange, ApplyOutOfRangeVisual, UpdateOutOfRangeStates
+
+local function ShowOverlay(button, id, overlayType, color, alpha, spellId, forceColor)
+    local cfg = EnsureDB()
+    local overlay = GetOrCreateOverlay(button, id)
+    local style = cfg.style
+    local scale = cfg.scale
+    local targetLayer = GetOrCreateStyleLayer(overlay, style)
+    local r, g, b, a
+    if type(forceColor) == "table" then
+        r, g, b, a = forceColor[1] or 1, forceColor[2] or 0.85, forceColor[3] or 0.2, forceColor[4] or GLOW_ALPHA
+    else
+        r, g, b, a = ResolveColor(targetMaxDps, overlayType, color, alpha, spellId)
+    end
+
+    ApplyStyleGeometry(overlay, button, style, scale)
+    overlay:SetAlpha(targetLayer.isAlert and GLOW_ALPHA or 1)
+
+    local now = GetTime()
+    for _, layer in pairs(overlay.layers) do
+        if layer == targetLayer then
+            ApplyLayerColor(layer, r, g, b, a)
+            if layer.isAlert then
+                local wasShown = layer:IsShown()
+                if not wasShown then
+                    local sameNext = (id == "next" and button == lastNextButton and (now - lastNextTime) < 4.0)
+                    local recentBlink = (overlay._lastHiddenAt ~= nil and (now - overlay._lastHiddenAt) < 1.2)
+                    local shouldFlash = cfg.startAnim and (id ~= "_gmd_missing_buff") and (not sameNext) and (not recentBlink)
+                    layer:Show()
+                    StartCirclingAlert(layer, shouldFlash)
+                else
+                    local startPlaying = layer.ProcStartAnim and layer.ProcStartAnim:IsPlaying()
+                    local loopPlaying  = layer.ProcLoop and layer.ProcLoop:IsPlaying()
+                    if not startPlaying and not loopPlaying then
+                        StartCirclingAlert(layer, false)
+                    end
+                end
+            else
+                if not layer:IsShown() then
+                    layer:Show()
+                elseif layer.group and not layer.group:IsPlaying() then
+                    layer.group:Play()
+                end
+            end
+        else
+            if layer:IsShown() then
+                layer:Hide()
+            end
+        end
+    end
+
+    if cfg.shimmerOverlay and style ~= "shimmer" then
+        local fx = overlay.shimmerFx
+        if not fx then
+            fx = BuildShimmerFx(overlay, button)
+            overlay.shimmerFx = fx
+        end
+        local bw = (button and button.GetWidth and button:GetWidth()) or 36
+        local bh = (button and button.GetHeight and button:GetHeight()) or 36
+        if bw <= 0 then bw = 36 end
+        if bh <= 0 then bh = 36 end
+        if fx._bw ~= bw or fx._bh ~= bh then
+            fx._bw = bw
+            fx._bh = bh
+            fx.sheen:SetSize(bw * 0.55, bh * 2.2)
+            fx.sheen:ClearAllPoints()
+            fx.sheen:SetPoint("CENTER", fx, "LEFT", -bw * 0.5, 0)
+            if fx.sweepAnim then
+                fx.sweepAnim:SetOffset(bw * 1.9, 0)
+            end
+        end
+        fx.sheen:SetVertexColor(r, g, b, (a or GLOW_ALPHA) * 0.85)
+        if not fx:IsShown() then
+            fx:Show()
+        elseif fx.group and not fx.group:IsPlaying() then
+            fx.group:Play()
+        end
+    elseif overlay.shimmerFx and overlay.shimmerFx:IsShown() then
+        overlay.shimmerFx:Hide()
+    end
+
+    if id == "next" then
+        lastNextButton = button
+        lastNextTime = now
+    end
+
+    local isOor = false
+    if IsOverlayOutOfRange then
+        isOor = IsOverlayOutOfRange(button, spellId, id)
+    end
+    if ApplyOutOfRangeVisual then
+        ApplyOutOfRangeVisual(overlay, targetLayer, isOor, r, g, b, a)
+    end
+
+    overlay:Show()
+    activeMap[overlay] = {
+        button      = button,
+        id          = id,
+        overlayType = overlayType,
+        color       = color,
+        alpha       = alpha,
+        spellId     = spellId,
+        forceColor  = forceColor,
+        layer       = targetLayer,
+        r           = r,
+        g           = g,
+        b           = b,
+        a           = a,
+        isOor       = isOor,
+    }
+end
+
+local function HideOverlay(button, id)
+    if not button or not button._gmdOverlays then return end
+    local key = (id ~= nil) and id or "_default"
+    local overlay = button._gmdOverlays[key]
+    if not overlay then return end
+    overlay._lastHiddenAt = GetTime()
+    if overlay.oorAnim and overlay.oorAnim:IsPlaying() then
+        overlay.oorAnim:Stop()
+    end
+    for _, layer in pairs(overlay.layers) do
+        layer._gmdPaused = false
+        layer:Hide()
+    end
+    if overlay.shimmerFx then
+        overlay.shimmerFx:Hide()
+    end
+    overlay:Hide()
+    activeMap[overlay] = nil
+end
+
+local BUFF_OVERLAY_ID = "_gmd_missing_buff"
+local activeBuffButtons = {} -- [button] = true
+local UpdateMissingBuffGlows
+
+local function ClearMissingBuffGlows()
+    for btn in pairs(activeBuffButtons) do
+        HideOverlay(btn, BUFF_OVERLAY_ID)
+    end
+    activeBuffButtons = {}
+end
+
+local function HideAllOverlays(includeBuffs)
+    local now = GetTime()
+    local nextActive = {}
+    for i = 1, #allOverlays do
+        local ov = allOverlays[i]
+        local info = activeMap[ov]
+        if (not includeBuffs) and info and info.id == BUFF_OVERLAY_ID then
+            nextActive[ov] = info
+        else
+            ov._lastHiddenAt = now
+            if ov.oorAnim and ov.oorAnim:IsPlaying() then
+                ov.oorAnim:Stop()
+            end
+            for _, layer in pairs(ov.layers) do
+                layer._gmdPaused = false
+                layer:Hide()
+            end
+            if ov.shimmerFx then
+                ov.shimmerFx:Hide()
+            end
+            ov:Hide()
+        end
+    end
+    activeMap = nextActive
+    if includeBuffs then
+        activeBuffButtons = {}
+    end
+end
+
+local function RefreshActiveOverlays()
+    local cfg = EnsureDB()
+    if not cfg.enabled then
+        HideAllOverlays(true)
+        return
+    end
+    local snapshot = {}
+    for _, info in pairs(activeMap) do
+        snapshot[#snapshot + 1] = info
+    end
+    for i = 1, #snapshot do
+        local info = snapshot[i]
+        ShowOverlay(info.button, info.id, info.overlayType, info.color, info.alpha, info.spellId, info.forceColor)
+    end
+    if UpdateMissingBuffGlows then
+        UpdateMissingBuffGlows()
+    end
+end
+
+-- ============================================================================
+-- Missing Self-Buff Reminders (Glowing Bars logic, Forever 16001 safe)
+-- ============================================================================
+local function IsSecretValue(v)
+    if v == nil then return false end
+    local isSec = rawget(_G, "issecretvalue")
+    if type(isSec) == "function" then
+        local ok, res = pcall(isSec, v)
+        if ok and res then return true end
+    end
+    local canAcc = rawget(_G, "canaccessvalue")
+    if type(canAcc) == "function" then
+        local ok, res = pcall(canAcc, v)
+        if ok and res == false then return true end
+    end
+    return false
+end
+
+local function GetSpellNameSafe(spellId)
+    if type(spellId) ~= "number" then return nil end
+    if C_Spell and C_Spell.GetSpellName then
+        local ok, name = pcall(C_Spell.GetSpellName, spellId)
+        if ok and type(name) == "string" and name ~= "" and not IsSecretValue(name) then
+            return name
+        end
+    end
+    local gsi = rawget(_G, "GetSpellInfo")
+    if type(gsi) == "function" then
+        local ok, name = pcall(gsi, spellId)
+        if ok and type(name) == "string" and name ~= "" and not IsSecretValue(name) then
+            return name
+        end
+    end
+    return nil
+end
+
+-- ============================================================================
+-- Out-of-Range Animation Indicator (secret-safe, pauses motion & pulses red)
+-- ============================================================================
+local function EnsureOorAnim(overlay)
+    if overlay.oorAnim then return overlay.oorAnim end
+    local grp = overlay:CreateAnimationGroup()
+    if grp then
+        local outA = grp:CreateAnimation("Alpha")
+        outA:SetOrder(1)
+        outA:SetFromAlpha(0.90)
+        outA:SetToAlpha(0.28)
+        outA:SetDuration(0.38)
+        outA:SetSmoothing("IN_OUT")
+
+        local inA = grp:CreateAnimation("Alpha")
+        inA:SetOrder(2)
+        inA:SetFromAlpha(0.28)
+        inA:SetToAlpha(0.90)
+        inA:SetDuration(0.38)
+        inA:SetSmoothing("IN_OUT")
+
+        grp:SetLooping("REPEAT")
+    end
+    overlay.oorAnim = grp
+    return grp
+end
+
+local function PauseAnimGroup(grp)
+    if not grp then return end
+    if grp.IsPlaying and grp:IsPlaying() then
+        if grp.Pause then
+            grp:Pause()
+        else
+            grp:Stop()
+        end
+    end
+end
+
+IsOverlayOutOfRange = function(button, spellId, id)
+    local cfg = EnsureDB()
+    if not cfg.rangeIndicator then return false end
+    if id == BUFF_OVERLAY_ID or id == "_gmd_panel_preview" or id == "_gmd_bar_preview" then
+        return false
+    end
+    if not (UnitExists and UnitExists("target")) then return false end
+    if UnitIsDead and UnitIsDead("target") then return false end
+    if UnitCanAttack then
+        local okA, canAtk = pcall(UnitCanAttack, "player", "target")
+        if not okA or IsSecretValue(canAtk) or not canAtk then return false end
+    end
+
+    local action = nil
+    if button and type(button.action) == "number" then
+        action = button.action
+    elseif button and button.GetAttribute then
+        local ok, attr = pcall(button.GetAttribute, button, "action")
+        if ok and type(attr) == "number" then action = attr end
+    end
+
+    if action then
+        if C_ActionBar and C_ActionBar.IsActionInRange then
+            local ok, inRange = pcall(C_ActionBar.IsActionInRange, action)
+            if ok and not IsSecretValue(inRange) and inRange ~= nil then
+                return (inRange == false or inRange == 0)
+            end
+        end
+        local legacy = rawget(_G, "IsActionInRange")
+        if type(legacy) == "function" then
+            local ok, inRange = pcall(legacy, action)
+            if ok and not IsSecretValue(inRange) and inRange ~= nil then
+                return (inRange == false or inRange == 0)
+            end
+        end
+    end
+
+    if type(spellId) == "number" then
+        if C_Spell and C_Spell.IsSpellInRange then
+            local ok, inRange = pcall(C_Spell.IsSpellInRange, spellId, "target")
+            if ok and not IsSecretValue(inRange) and inRange ~= nil then
+                return (inRange == false or inRange == 0)
+            end
+        end
+        local nm = GetSpellNameSafe(spellId)
+        local legacySpell = rawget(_G, "IsSpellInRange")
+        if nm and type(legacySpell) == "function" then
+            local ok, inRange = pcall(legacySpell, nm, "target")
+            if ok and not IsSecretValue(inRange) and inRange ~= nil then
+                return (inRange == false or inRange == 0)
+            end
+        end
+    end
+    return false
+end
+
+ApplyOutOfRangeVisual = function(overlay, layer, isOor, r, g, b, a)
+    if not overlay or not layer then return end
+    if isOor then
+        ApplyLayerColor(layer, OOR_COLOR[1], OOR_COLOR[2], OOR_COLOR[3], a or GLOW_ALPHA)
+        if overlay.shimmerFx and overlay.shimmerFx.sheen then
+            overlay.shimmerFx.sheen:SetVertexColor(OOR_COLOR[1], OOR_COLOR[2], OOR_COLOR[3], (a or GLOW_ALPHA) * 0.85)
+            PauseAnimGroup(overlay.shimmerFx.group)
+        end
+        layer._gmdPaused = true
+        PauseAnimGroup(layer.group)
+        PauseAnimGroup(layer.ProcLoop)
+        PauseAnimGroup(layer.ProcStartAnim)
+        local oor = EnsureOorAnim(overlay)
+        if oor and not oor:IsPlaying() then
+            oor:Play()
+        end
+    else
+        if overlay.oorAnim and overlay.oorAnim:IsPlaying() then
+            overlay.oorAnim:Stop()
+        end
+        overlay:SetAlpha(layer.isAlert and GLOW_ALPHA or 1)
+        layer._gmdPaused = false
+        ApplyLayerColor(layer, r, g, b, a or GLOW_ALPHA)
+        if layer.isAlert then
+            if layer:IsShown() then
+                local sp = layer.ProcStartAnim and layer.ProcStartAnim:IsPlaying()
+                local lp = layer.ProcLoop and layer.ProcLoop:IsPlaying()
+                if not sp and not lp then
+                    StartCirclingAlert(layer, false)
+                end
+            end
+        elseif layer.group and layer:IsShown() and not layer.group:IsPlaying() then
+            layer.group:Play()
+        end
+        if overlay.shimmerFx and overlay.shimmerFx:IsShown() then
+            overlay.shimmerFx.sheen:SetVertexColor(r, g, b, (a or GLOW_ALPHA) * 0.85)
+            if overlay.shimmerFx.group and not overlay.shimmerFx.group:IsPlaying() then
+                overlay.shimmerFx.group:Play()
+            end
+        end
+    end
+end
+
+UpdateOutOfRangeStates = function()
+    local cfg = EnsureDB()
+    if not cfg.enabled then return end
+    if next(activeMap) == nil then return end
+    for ov, info in pairs(activeMap) do
+        if info.id ~= BUFF_OVERLAY_ID and info.id ~= "_gmd_panel_preview" and info.id ~= "_gmd_bar_preview" then
+            local oor = IsOverlayOutOfRange(info.button, info.spellId, info.id)
+            if oor ~= info.isOor then
+                info.isOor = oor
+                ApplyOutOfRangeVisual(ov, info.layer, oor, info.r, info.g, info.b, info.a)
+            end
+        end
+    end
+end
+
+local function NormalizeSpellName(name)
+    if type(name) ~= "string" or name == "" then return nil end
+    local base = string.match(name, "^(.-)%s*%(") or name
+    return string.lower(string.gsub(base, "^%s*(.-)%s*$", "%1"))
+end
+
+local CLASS_BUFF_GROUPS = {
+    WARLOCK = {
+        { ids = { 706, 687 } },                                 -- Demon Armor / Demon Skin
+        { ids = { 19028 }, petOnly = true },                    -- Soul Link
+        { ids = { 5697 }, swimOnly = true },                    -- Unending Breath
+    },
+    MAGE = {
+        { ids = { 1459, 23028 } },                              -- Arcane Intellect / Brilliance
+        { ids = { 6117, 7302, 168 } },                          -- Mage / Ice / Frost Armor
+    },
+    PRIEST = {
+        { ids = { 1243, 21562 } },                              -- Power Word: Fortitude / Prayer
+        { ids = { 588 } },                                      -- Inner Fire
+        { ids = { 14752, 27681 } },                             -- Divine Spirit / Prayer
+        { ids = { 976, 27683 } },                               -- Shadow Protection / Prayer
+        { ids = { 15473 } },                                    -- Shadowform
+    },
+    DRUID = {
+        { ids = { 1126, 21849 } },                              -- Mark / Gift of the Wild
+        { ids = { 467 } },                                      -- Thorns
+    },
+    PALADIN = {
+        { ids = { 465, 7294, 19746, 20218, 19891, 19888, 19876 } }, -- Auras
+        { ids = { 20217, 19740, 19742, 1038, 19977, 25898, 25782, 25894, 25895, 25890 } }, -- Blessings
+    },
+    SHAMAN = {
+        { ids = { 324, 408510 } },                              -- Lightning / Water Shield
+    },
+    HUNTER = {
+        { ids = { 13165, 13163, 20043, 5118, 13159, 13161 } },  -- Aspects
+        { ids = { 19506 } },                                    -- Trueshot Aura
+    },
+    WARRIOR = {
+        { ids = { 6673 } },                                     -- Battle Shout
+    },
+    ROGUE = {},
+}
+
+local function ButtonHasActiveMaxDpsGlow(btn)
+    if not btn or not btn._gmdOverlays then return false end
+    local nextOv = btn._gmdOverlays["next"]
+    if nextOv and nextOv:IsShown() then return true end
+    return false
+end
+
+local function ScanBuffButtons()
+    local map = {} -- [normalizedSpellName] = { btn1, btn2, ... }
+    local seen = {}
+
+    local function recordButtonSpell(btn, spellName)
+        local key = NormalizeSpellName(spellName)
+        if not key then return end
+        local list = map[key]
+        if not list then
+            list = {}
+            map[key] = list
+        end
+        for i = 1, #list do
+            if list[i] == btn then return end
+        end
+        list[#list + 1] = btn
+    end
+
+    local function inspectButton(btn)
+        if not btn or seen[btn] or type(btn) ~= "table" then return end
+        seen[btn] = true
+        if btn.IsShown and not btn:IsShown() then return end
+
+        local action = nil
+        if type(btn.action) == "number" then
+            action = btn.action
+        elseif btn.GetAttribute then
+            local ok, attr = pcall(btn.GetAttribute, btn, "action")
+            if ok and type(attr) == "number" then action = attr end
+        end
+        if action and GetActionInfo then
+            local ok, aType, aId = pcall(GetActionInfo, action)
+            if ok then
+                if aType == "spell" and type(aId) == "number" then
+                    local nm = GetSpellNameSafe(aId)
+                    if nm then recordButtonSpell(btn, nm) end
+                elseif aType == "macro" and aId and GetMacroSpell then
+                    local okM, mSpell = pcall(GetMacroSpell, aId)
+                    if okM and type(mSpell) == "number" then
+                        local nm = GetSpellNameSafe(mSpell)
+                        if nm then recordButtonSpell(btn, nm) end
+                    elseif okM and type(mSpell) == "string" and mSpell ~= "" then
+                        recordButtonSpell(btn, mSpell)
+                    end
+                end
+            end
+        end
+    end
+
+    local blizzPrefixes = {
+        "ActionButton",
+        "MultiBarBottomLeftButton",
+        "MultiBarBottomRightButton",
+        "MultiBarRightButton",
+        "MultiBarLeftButton",
+        "MultiBar5Button",
+        "MultiBar6Button",
+        "MultiBar7Button",
+    }
+    for p = 1, #blizzPrefixes do
+        local prefix = blizzPrefixes[p]
+        for i = 1, 12 do
+            inspectButton(rawget(_G, prefix .. i))
+        end
+    end
+    for i = 1, 120 do
+        inspectButton(rawget(_G, "BT4Button" .. i))
+        inspectButton(rawget(_G, "DominosActionButton" .. i))
+    end
+    for b = 1, 10 do
+        for i = 1, 12 do
+            inspectButton(rawget(_G, "ElvUI_Bar" .. b .. "Button" .. i))
+        end
+    end
+    if targetMaxDps and type(targetMaxDps.Spells) == "table" then
+        for spId, btns in pairs(targetMaxDps.Spells) do
+            if type(spId) == "number" and type(btns) == "table" then
+                local nm = GetSpellNameSafe(spId)
+                if nm then
+                    for _, btn in pairs(btns) do
+                        if type(btn) == "table" and (not btn.IsShown or btn:IsShown()) then
+                            recordButtonSpell(btn, nm)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return map
+end
+
+local function ScanPlayerAurasSafe()
+    local activeNames = {}
+    local activeIds = {}
+    local hasHidden = false
+
+    if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
+        for i = 1, 60 do
+            local ok, aura = pcall(C_UnitAuras.GetAuraDataByIndex, "player", i, "HELPFUL")
+            if not ok or not aura then break end
+            local sid = aura.spellId
+            local nm  = aura.name
+            local sidSec = IsSecretValue(sid)
+            local nmSec  = IsSecretValue(nm)
+            if sidSec and nmSec then
+                hasHidden = true
+                return nil, true
+            end
+            if (not sidSec) and type(sid) == "number" then
+                activeIds[sid] = true
+                local resolved = GetSpellNameSafe(sid)
+                local key = NormalizeSpellName(resolved)
+                if key then activeNames[key] = true end
+            end
+            if (not nmSec) and type(nm) == "string" and nm ~= "" then
+                local key = NormalizeSpellName(nm)
+                if key then activeNames[key] = true end
+            end
+        end
+    elseif UnitBuff then
+        for i = 1, 60 do
+            local ok, nm, _, _, _, _, _, _, _, _, sid = pcall(UnitBuff, "player", i)
+            if not ok or (nm == nil and sid == nil) then break end
+            local sidSec = IsSecretValue(sid)
+            local nmSec  = IsSecretValue(nm)
+            if sidSec and nmSec then
+                hasHidden = true
+                return nil, true
+            end
+            if (not sidSec) and type(sid) == "number" then
+                activeIds[sid] = true
+            end
+            if (not nmSec) and type(nm) == "string" and nm ~= "" then
+                local key = NormalizeSpellName(nm)
+                if key then activeNames[key] = true end
+            end
+        end
+    end
+    return { names = activeNames, ids = activeIds }, hasHidden
+end
+
+UpdateMissingBuffGlows = function()
+    local cfg = EnsureDB()
+    if (not cfg.enabled) or (not cfg.missingBuffs) then
+        ClearMissingBuffGlows()
+        return
+    end
+    if (UnitIsDeadOrGhost and UnitIsDeadOrGhost("player"))
+        or (UnitOnTaxi and UnitOnTaxi("player"))
+        or (IsMounted and IsMounted())
+        or (UnitInVehicle and UnitInVehicle("player"))
+    then
+        ClearMissingBuffGlows()
+        return
+    end
+
+    local _, classFile = UnitClass and UnitClass("player")
+    local groups = classFile and CLASS_BUFF_GROUPS[classFile]
+    if not groups or #groups == 0 then
+        ClearMissingBuffGlows()
+        return
+    end
+
+    local auras, hasHidden = ScanPlayerAurasSafe()
+    if hasHidden or not auras then
+        ClearMissingBuffGlows()
+        return
+    end
+
+    local buttonMap = ScanBuffButtons()
+    local desiredButtons = {}
+    local buffColor = { SMART_COLORS.buff[1], SMART_COLORS.buff[2], SMART_COLORS.buff[3], GLOW_ALPHA }
+
+    for g = 1, #groups do
+        local grp = groups[g]
+        local condOk = true
+        if grp.petOnly then
+            condOk = (UnitExists and UnitExists("pet")) and (not (UnitIsDead and UnitIsDead("pet"))) or false
+        elseif grp.swimOnly then
+            condOk = (IsSwimming and IsSwimming()) or false
+        end
+
+        if condOk then
+            local isUp = false
+            for i = 1, #grp.ids do
+                local sid = grp.ids[i]
+                if auras.ids[sid] then
+                    isUp = true
+                    break
+                end
+                local nm = GetSpellNameSafe(sid)
+                local key = NormalizeSpellName(nm)
+                if key and auras.names[key] then
+                    isUp = true
+                    break
+                end
+            end
+
+            if not isUp then
+                for i = 1, #grp.ids do
+                    local sid = grp.ids[i]
+                    local nm = GetSpellNameSafe(sid)
+                    local key = NormalizeSpellName(nm)
+                    local btns = key and buttonMap[key]
+                    if btns and #btns > 0 then
+                        for b = 1, #btns do
+                            local btn = btns[b]
+                            if not ButtonHasActiveMaxDpsGlow(btn) then
+                                desiredButtons[btn] = sid
+                            end
+                        end
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    for btn in pairs(activeBuffButtons) do
+        if not desiredButtons[btn] then
+            HideOverlay(btn, BUFF_OVERLAY_ID)
+            activeBuffButtons[btn] = nil
+        end
+    end
+
+    for btn, sid in pairs(desiredButtons) do
+        ShowOverlay(btn, BUFF_OVERLAY_ID, "normal", nil, nil, sid, buffColor)
+        activeBuffButtons[btn] = true
+    end
+end
+
+local function ShouldShowGlow()
+    local cfg = EnsureDB()
+    if not cfg.enemyTargetOnly then return true end
+    if UnitAffectingCombat and UnitAffectingCombat("player") then return true end
+    if not (UnitExists and UnitExists("target")) then return false end
+    if UnitIsDead and UnitIsDead("target") then return false end
+    if UnitCanAttack then
+        local ok, canAtk = pcall(UnitCanAttack, "player", "target")
+        return ok and (canAtk and true or false) or false
+    end
+    return true
+end
+
+local function HookMaxDps()
+    if hooked then return true end
+    local md = FindMaxDps()
+    if not md or type(md.Glow) ~= "function" or type(md.HideGlow) ~= "function" then
+        return false
+    end
+
+    targetMaxDps   = md
+    origGlow       = md.Glow
+    origHideGlow   = md.HideGlow
+    origDestroyAll = md.DestroyAllOverlays
+    origGlowSpell  = md.GlowSpell
+
+    if type(origGlowSpell) == "function" then
+        md.GlowSpell = function(self, spellId, ...)
+            local prev = currentNextSpellId
+            currentNextSpellId = spellId
+            local r1, r2, r3 = origGlowSpell(self, spellId, ...)
+            currentNextSpellId = prev
+            return r1, r2, r3
+        end
+    end
+
+    md.Glow = function(self, button, id, texture, overlayType, color, alpha)
+        local cfg = EnsureDB()
+        if not cfg.enabled then
+            HideOverlay(button, id)
+            return origGlow(self, button, id, texture, overlayType, color, alpha)
+        end
+        if type(button) ~= "table" then return end
+        if origHideGlow then
+            pcall(origHideGlow, self, button, id)
+        end
+        if not ShouldShowGlow() then
+            HideOverlay(button, id)
+            return
+        end
+        local spellId = ResolveSpellId(button, id)
+        ShowOverlay(button, id, overlayType, color, alpha, spellId)
+    end
+
+    md.HideGlow = function(self, button, id)
+        HideOverlay(button, id)
+        if origHideGlow then
+            return origHideGlow(self, button, id)
+        end
+    end
+
+    if type(origDestroyAll) == "function" then
+        md.DestroyAllOverlays = function(self, ...)
+            HideAllOverlays(false)
+            local r1, r2, r3 = origDestroyAll(self, ...)
+            if UpdateMissingBuffGlows then UpdateMissingBuffGlows() end
+            return r1, r2, r3
+        end
+    end
+
+    hooked = true
+    return true
+end
+
+local optionsPanel = nil
+local blizzCategoryID = nil
+local updatingOptionsUI = false
+
+local function GetMaxDpsStatus()
+    if hooked then return "hooked" end
+    local exists = nil
+    if C_AddOns and C_AddOns.DoesAddOnExist then
+        local ok, res = pcall(C_AddOns.DoesAddOnExist, "MaxDps")
+        if ok then exists = res end
+    elseif GetAddOnInfo then
+        local ok, name = pcall(GetAddOnInfo, "MaxDps")
+        if ok then exists = (name ~= nil) end
+    end
+    if exists == false then return "missing" end
+
+    local enableState = nil
+    if C_AddOns and C_AddOns.GetAddOnEnableState then
+        local player = UnitName and UnitName("player") or nil
+        local ok, st = pcall(C_AddOns.GetAddOnEnableState, "MaxDps", player)
+        if ok and type(st) == "number" then
+            enableState = st
+        else
+            local ok2, st2 = pcall(C_AddOns.GetAddOnEnableState, player, "MaxDps")
+            if ok2 and type(st2) == "number" then enableState = st2 end
+        end
+    elseif GetAddOnEnableState then
+        local player = UnitName and UnitName("player") or nil
+        local ok, st = pcall(GetAddOnEnableState, player, "MaxDps")
+        if ok and type(st) == "number" then enableState = st end
+    end
+    if enableState == 0 then return "disabled" end
+
+    local loaded = false
+    if C_AddOns and C_AddOns.IsAddOnLoaded then
+        local ok, res = pcall(C_AddOns.IsAddOnLoaded, "MaxDps")
+        if ok then loaded = (res == true) end
+    elseif IsAddOnLoaded then
+        local ok, res = pcall(IsAddOnLoaded, "MaxDps")
+        if ok then loaded = (res == true) end
+    end
+    if exists == nil and not loaded then return "missing" end
+    return "unloaded"
+end
+
+local PREVIEW_CYCLE = {
+    { key = "default",  label = "Rotation",   color = SMART_COLORS.default },
+    { key = "proc",     label = "Proc",       color = SMART_COLORS.proc },
+    { key = "cooldown", label = "Cooldown",   color = SMART_COLORS.cooldown },
+    { key = "debuff",   label = "Debuff/DoT", color = SMART_COLORS.debuff },
+    { key = "buff",     label = "Buff",       color = SMART_COLORS.buff },
+}
+local previewCycleIndex = 1
+local barPreviewTimer   = nil
+local barPreviewButtons = {}
+
+local function ClearBarPreview()
+    if barPreviewTimer and barPreviewTimer.Cancel then
+        pcall(barPreviewTimer.Cancel, barPreviewTimer)
+    end
+    barPreviewTimer = nil
+    for i = 1, #barPreviewButtons do
+        HideOverlay(barPreviewButtons[i], "_gmd_bar_preview")
+    end
+    barPreviewButtons = {}
+end
+
+local function CollectPreviewButtons(maxCount)
+    local found, seen = {}, {}
+    local function add(btn)
+        if not btn or seen[btn] or type(btn) ~= "table" then return end
+        if btn.IsShown and not btn:IsShown() then return end
+        if btn.GetWidth and (btn:GetWidth() or 0) <= 0 then return end
+        seen[btn] = true
+        found[#found + 1] = btn
+    end
+    if targetMaxDps and type(targetMaxDps.Spells) == "table" then
+        for _, btns in pairs(targetMaxDps.Spells) do
+            if type(btns) == "table" then
+                for _, btn in pairs(btns) do
+                    add(btn)
+                    if #found >= maxCount then return found end
+                end
+            end
+        end
+    end
+    for i = 1, 12 do
+        local btn = rawget(_G, "ActionButton" .. i)
+        if btn then
+            add(btn)
+            if #found >= maxCount then return found end
+        end
+    end
+    return found
+end
+
+local function TriggerBarPreview()
+    ClearBarPreview()
+    local cfg = EnsureDB()
+    local btns = CollectPreviewButtons(5)
+    if #btns == 0 then
+        Print("No visible action buttons found to preview.")
+        return
+    end
+    local g = targetMaxDps and targetMaxDps.db and targetMaxDps.db.global
+    local mdNormal = (g and type(g.highlightColor) == "table") and { g.highlightColor.r or 1, g.highlightColor.g or 0.85, g.highlightColor.b or 0.2, GLOW_ALPHA } or SMART_COLORS.default
+    local mdCD     = (g and type(g.cooldownColor) == "table")  and { g.cooldownColor.r or 1, g.cooldownColor.g or 1, g.cooldownColor.b or 1, GLOW_ALPHA } or SMART_COLORS.cooldown
+
+    for i = 1, #btns do
+        local btn = btns[i]
+        local forceCol
+        if cfg.colorMode == "smart" then
+            local p = PREVIEW_CYCLE[((i - 1) % #PREVIEW_CYCLE) + 1]
+            forceCol = { p.color[1], p.color[2], p.color[3], GLOW_ALPHA }
+        else
+            forceCol = (i == 3) and mdCD or mdNormal
+        end
+        ShowOverlay(btn, "_gmd_bar_preview", (i == 3) and "cooldown" or "normal", nil, nil, nil, forceCol)
+        barPreviewButtons[#barPreviewButtons + 1] = btn
+    end
+    Print("Previewing |cff38D975" .. cfg.style .. "|r on " .. #btns .. " bar button(s) for 5s.")
+    barPreviewTimer = C_Timer.NewTimer(5, ClearBarPreview)
+end
+
+local function RefreshEmbeddedPreview()
+    if not optionsPanel or not optionsPanel.previewBtn then return end
+    local btn = optionsPanel.previewBtn
+    if not optionsPanel:IsShown() then
+        HideOverlay(btn, "_gmd_panel_preview")
+        return
+    end
+    local cfg = EnsureDB()
+    local tex = btn.iconTex
+    if tex then
+        local actTex = (GetActionTexture and GetActionTexture(1)) or nil
+        tex:SetTexture(actTex or "Interface\\Icons\\Spell_Shadow_ShadowBolt")
+    end
+    local forceCol
+    local capText
+    if cfg.colorMode == "smart" then
+        local p = PREVIEW_CYCLE[previewCycleIndex] or PREVIEW_CYCLE[1]
+        forceCol = { p.color[1], p.color[2], p.color[3], GLOW_ALPHA }
+        capText = "Live Preview\n|cff94A3B8(" .. p.label .. " - click)|r"
+    else
+        local g = targetMaxDps and targetMaxDps.db and targetMaxDps.db.global
+        if g and type(g.highlightColor) == "table" then
+            forceCol = { g.highlightColor.r or 1, g.highlightColor.g or 0.85, g.highlightColor.b or 0.2, GLOW_ALPHA }
+        else
+            forceCol = { SMART_COLORS.default[1], SMART_COLORS.default[2], SMART_COLORS.default[3], GLOW_ALPHA }
+        end
+        capText = "Live Preview\n|cff94A3B8(MaxDps Color)|r"
+    end
+    if optionsPanel.previewHint then
+        optionsPanel.previewHint:SetText(capText)
+    end
+    if cfg.enabled then
+        ShowOverlay(btn, "_gmd_panel_preview", "normal", nil, nil, nil, forceCol)
+    else
+        HideOverlay(btn, "_gmd_panel_preview")
+    end
+end
+
+local function RefreshOptionsPanel()
+    if not optionsPanel then return end
+    local cfg = EnsureDB()
+    updatingOptionsUI = true
+
+    if optionsPanel.hookStatus then
+        local st = GetMaxDpsStatus()
+        local label = "|cffF56565MaxDps not loaded|r"
+        if st == "hooked" then
+            label = "|cff38D975Hooked to MaxDps|r"
+        elseif st == "missing" then
+            label = "|cffF56565MaxDps not installed|r"
+        elseif st == "disabled" then
+            label = "|cffF56565MaxDps disabled|r"
+        end
+        optionsPanel.hookStatus:SetText("Status: " .. label)
+    end
+
+    if optionsPanel.enableCB then
+        optionsPanel.enableCB:SetChecked(cfg.enabled and true or false)
+    end
+    if optionsPanel.startAnimCB then
+        optionsPanel.startAnimCB:SetChecked(cfg.startAnim and true or false)
+    end
+    if optionsPanel.enemyTargetCB then
+        optionsPanel.enemyTargetCB:SetChecked(cfg.enemyTargetOnly and true or false)
+    end
+    if optionsPanel.shimmerOverlayCB then
+        optionsPanel.shimmerOverlayCB:SetChecked(cfg.shimmerOverlay and true or false)
+    end
+    if optionsPanel.missingBuffsCB then
+        optionsPanel.missingBuffsCB:SetChecked(cfg.missingBuffs and true or false)
+    end
+    if optionsPanel.rangeCB then
+        optionsPanel.rangeCB:SetChecked(cfg.rangeIndicator and true or false)
+    end
+
+    if optionsPanel.styleButtons then
+        for id, btn in pairs(optionsPanel.styleButtons) do
+            if id == cfg.style then
+                btn:SetBackdropColor(0.24, 0.19, 0.08, 0.96)
+                btn:SetBackdropBorderColor(0.95, 0.78, 0.28, 1.0)
+                if btn.lbl then btn.lbl:SetTextColor(1.0, 0.88, 0.35) end
+            else
+                btn:SetBackdropColor(0.08, 0.10, 0.15, 0.92)
+                btn:SetBackdropBorderColor(0.28, 0.33, 0.42, 0.85)
+                if btn.lbl then btn.lbl:SetTextColor(0.82, 0.86, 0.92) end
+            end
+        end
+    end
+
+    if optionsPanel.colorButtons then
+        for id, btn in pairs(optionsPanel.colorButtons) do
+            if id == cfg.colorMode then
+                btn:SetBackdropColor(0.24, 0.19, 0.08, 0.96)
+                btn:SetBackdropBorderColor(0.95, 0.78, 0.28, 1.0)
+                if btn.lbl then btn.lbl:SetTextColor(1.0, 0.88, 0.35) end
+            else
+                btn:SetBackdropColor(0.08, 0.10, 0.15, 0.92)
+                btn:SetBackdropBorderColor(0.28, 0.33, 0.42, 0.85)
+                if btn.lbl then btn.lbl:SetTextColor(0.82, 0.86, 0.92) end
+            end
+        end
+    end
+
+    if optionsPanel.scaleSlider then
+        optionsPanel.scaleSlider:SetValue(cfg.scale)
+    end
+    if optionsPanel.scaleVal then
+        optionsPanel.scaleVal:SetText(string.format("%.2fx", cfg.scale))
+    end
+
+    updatingOptionsUI = false
+    RefreshEmbeddedPreview()
+end
+
+local function CreateOptionToggleBtn(parent, width, height, labelText, onClick)
+    local b = CreateFrame("Button", nil, parent, "BackdropTemplate")
+    b:SetSize(width, height)
+    b:SetBackdrop({
+        bgFile   = "Interface\\Buttons\\WHITE8x8",
+        edgeFile = "Interface\\Buttons\\WHITE8x8",
+        edgeSize = 1,
+    })
+    b:SetBackdropColor(0.08, 0.10, 0.15, 0.92)
+    b:SetBackdropBorderColor(0.28, 0.33, 0.42, 0.85)
+
+    local hl = b:CreateTexture(nil, "HIGHLIGHT")
+    hl:SetPoint("TOPLEFT", 1, -1)
+    hl:SetPoint("BOTTOMRIGHT", -1, 1)
+    hl:SetColorTexture(0.95, 0.78, 0.28, 0.16)
+
+    local lbl = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    lbl:SetPoint("CENTER")
+    lbl:SetText(labelText)
+    b.lbl = lbl
+
+    b:SetScript("OnClick", onClick)
+    return b
+end
+
+local function OpenOptionsPanel()
+    if _G.Settings and _G.Settings.OpenToCategory and blizzCategoryID then
+        pcall(_G.Settings.OpenToCategory, blizzCategoryID)
+    elseif _G.InterfaceOptionsFrame_OpenToCategory and optionsPanel then
+        pcall(_G.InterfaceOptionsFrame_OpenToCategory, optionsPanel)
+        pcall(_G.InterfaceOptionsFrame_OpenToCategory, optionsPanel)
+    end
+end
+
+local function RegisterOptionsPanel()
+    if optionsPanel then return end
+
+    local panel = CreateFrame("Frame", "GlowingMaxDpsOptionsPanel")
+    panel.name = "Glowing MaxDps"
+
+    local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+    title:SetPoint("TOPLEFT", 16, -16)
+    title:SetText("|cffE5B842Glowing MaxDps|r  |cff94A3B8v1.0.0|r")
+
+    local sub = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    sub:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -6)
+    sub:SetWidth(560)
+    sub:SetJustifyH("LEFT")
+    sub:SetText("|cffA0AEC01:1 Glowing Bars-style GPU animations for MaxDps action bar highlights.|r")
+
+    local statusFS = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    statusFS:SetPoint("TOPLEFT", sub, "BOTTOMLEFT", 0, -6)
+    panel.hookStatus = statusFS
+
+    local div = panel:CreateTexture(nil, "ARTWORK")
+    div:SetHeight(1)
+    div:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -80)
+    div:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -16, -80)
+    div:SetColorTexture(0.90, 0.72, 0.26, 0.55)
+
+    -- Enable checkbox
+    local cb = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+    cb:SetSize(26, 26)
+    cb:SetPoint("TOPLEFT", panel, "TOPLEFT", 14, -96)
+    local cbLbl = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    cbLbl:SetPoint("LEFT", cb, "RIGHT", 6, 0)
+    cbLbl:SetText("Enable Glowing MaxDps")
+    local cbHit = CreateFrame("Button", nil, panel)
+    cbHit:SetPoint("LEFT", cb, "RIGHT", 0, 0)
+    cbHit:SetSize(180, 26)
+    cbHit:SetScript("OnClick", function() cb:Click() end)
+    cb:SetScript("OnClick", function(self)
+        local cfg = EnsureDB()
+        cfg.enabled = self:GetChecked() and true or false
+        if cfg.enabled then
+            if targetMaxDps and targetMaxDps.DestroyAllOverlays then
+                pcall(targetMaxDps.DestroyAllOverlays, targetMaxDps)
+            end
+        else
+            HideAllOverlays(true)
+        end
+        RefreshOptionsPanel()
+    end)
+    panel.enableCB = cb
+
+    -- Out-of-Range Indicator checkbox (second column, row 1 - clean 2x3 grid)
+    local rangeCB = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+    rangeCB:SetSize(26, 26)
+    rangeCB:SetPoint("TOPLEFT", panel, "TOPLEFT", 280, -96)
+    local rangeLbl = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    rangeLbl:SetPoint("LEFT", rangeCB, "RIGHT", 6, 0)
+    rangeLbl:SetText("Out-of-Range Indicator")
+    local rangeHit = CreateFrame("Button", nil, panel)
+    rangeHit:SetPoint("LEFT", rangeCB, "RIGHT", 0, 0)
+    rangeHit:SetSize(200, 26)
+    rangeHit:SetScript("OnClick", function() rangeCB:Click() end)
+    rangeCB:SetScript("OnClick", function(self)
+        local cfg = EnsureDB()
+        cfg.rangeIndicator = self:GetChecked() and true or false
+        if UpdateOutOfRangeStates then
+            UpdateOutOfRangeStates()
+        end
+        RefreshOptionsPanel()
+    end)
+    panel.rangeCB = rangeCB
+
+    -- Start flash checkbox
+    local flashCB = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+    flashCB:SetSize(26, 26)
+    flashCB:SetPoint("TOPLEFT", panel, "TOPLEFT", 14, -124)
+    local flashLbl = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    flashLbl:SetPoint("LEFT", flashCB, "RIGHT", 6, 0)
+    flashLbl:SetText("Play Start Flash (Circling)")
+    local flashHit = CreateFrame("Button", nil, panel)
+    flashHit:SetPoint("LEFT", flashCB, "RIGHT", 0, 0)
+    flashHit:SetSize(200, 26)
+    flashHit:SetScript("OnClick", function() flashCB:Click() end)
+    flashCB:SetScript("OnClick", function(self)
+        local cfg = EnsureDB()
+        cfg.startAnim = self:GetChecked() and true or false
+        RefreshActiveOverlays()
+        RefreshOptionsPanel()
+    end)
+    panel.startAnimCB = flashCB
+
+    -- Mixable Shimmer Sweep Overlay checkbox (second column beside Start Flash)
+    local shimCB = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+    shimCB:SetSize(26, 26)
+    shimCB:SetPoint("TOPLEFT", panel, "TOPLEFT", 280, -124)
+    local shimLbl = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    shimLbl:SetPoint("LEFT", shimCB, "RIGHT", 6, 0)
+    shimLbl:SetText("Mix Shimmer Sweep Overlay")
+    local shimHit = CreateFrame("Button", nil, panel)
+    shimHit:SetPoint("LEFT", shimCB, "RIGHT", 0, 0)
+    shimHit:SetSize(210, 26)
+    shimHit:SetScript("OnClick", function() shimCB:Click() end)
+    shimCB:SetScript("OnClick", function(self)
+        local cfg = EnsureDB()
+        cfg.shimmerOverlay = self:GetChecked() and true or false
+        RefreshActiveOverlays()
+        RefreshOptionsPanel()
+    end)
+    panel.shimmerOverlayCB = shimCB
+
+    -- Missing self-buff reminders checkbox (second column beside Enemy Target filter)
+    local buffCB = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+    buffCB:SetSize(26, 26)
+    buffCB:SetPoint("TOPLEFT", panel, "TOPLEFT", 280, -152)
+    local buffLbl = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    buffLbl:SetPoint("LEFT", buffCB, "RIGHT", 6, 0)
+    buffLbl:SetText("Missing Self-Buff Reminders")
+    local buffHit = CreateFrame("Button", nil, panel)
+    buffHit:SetPoint("LEFT", buffCB, "RIGHT", 0, 0)
+    buffHit:SetSize(210, 26)
+    buffHit:SetScript("OnClick", function() buffCB:Click() end)
+    buffCB:SetScript("OnClick", function(self)
+        local cfg = EnsureDB()
+        cfg.missingBuffs = self:GetChecked() and true or false
+        if UpdateMissingBuffGlows then
+            UpdateMissingBuffGlows()
+        end
+        RefreshOptionsPanel()
+    end)
+    panel.missingBuffsCB = buffCB
+
+    -- Enemy target filter checkbox
+    local tgtCB = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+    tgtCB:SetSize(26, 26)
+    tgtCB:SetPoint("TOPLEFT", panel, "TOPLEFT", 14, -152)
+    local tgtLbl = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    tgtLbl:SetPoint("LEFT", tgtCB, "RIGHT", 6, 0)
+    tgtLbl:SetText("Only Show With Enemy Target")
+    local tgtHit = CreateFrame("Button", nil, panel)
+    tgtHit:SetPoint("LEFT", tgtCB, "RIGHT", 0, 0)
+    tgtHit:SetSize(210, 26)
+    tgtHit:SetScript("OnClick", function() tgtCB:Click() end)
+    tgtCB:SetScript("OnClick", function(self)
+        local cfg = EnsureDB()
+        cfg.enemyTargetOnly = self:GetChecked() and true or false
+        if not ShouldShowGlow() then
+            HideAllOverlays()
+        elseif targetMaxDps and targetMaxDps.rotationEnabled and targetMaxDps.InvokeNextSpell then
+            pcall(targetMaxDps.InvokeNextSpell, targetMaxDps)
+        end
+        RefreshOptionsPanel()
+    end)
+    panel.enemyTargetCB = tgtCB
+
+    -- Glow Style section (2 rows of 5)
+    local styleLbl = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    styleLbl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -198)
+    styleLbl:SetText("|cffE5B842Glow Style|r")
+
+    local styleDefs = {
+        { id = "circling",  label = "Circling" },
+        { id = "clean",     label = "Clean" },
+        { id = "breathing", label = "Breathing" },
+        { id = "classic",   label = "Classic" },
+        { id = "brackets",  label = "Brackets" },
+        { id = "pixel",     label = "Pixel" },
+        { id = "ring",      label = "Ring" },
+        { id = "solid",     label = "Solid" },
+        { id = "starburst", label = "Starburst" },
+        { id = "shimmer",   label = "Shimmer" },
+    }
+    panel.styleButtons = {}
+    for i, def in ipairs(styleDefs) do
+        local col = (i - 1) % 5
+        local row = math.floor((i - 1) / 5)
+        local b = CreateOptionToggleBtn(panel, 104, 24, def.label, function()
+            local cfg = EnsureDB()
+            cfg.style = def.id
+            RefreshActiveOverlays()
+            RefreshOptionsPanel()
+        end)
+        b:SetPoint("TOPLEFT", panel, "TOPLEFT", 16 + col * 112, -222 - row * 30)
+        panel.styleButtons[def.id] = b
+    end
+
+    -- Color Mode section
+    local colorLbl = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    colorLbl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -300)
+    colorLbl:SetText("|cffE5B842Color Mode|r")
+
+    local colorDefs = {
+        { id = "maxdps", label = "MaxDps Colors" },
+        { id = "smart",  label = "Smart (Glowing Bars)" },
+    }
+    panel.colorButtons = {}
+    for i, def in ipairs(colorDefs) do
+        local b = CreateOptionToggleBtn(panel, 180, 26, def.label, function()
+            local cfg = EnsureDB()
+            cfg.colorMode = def.id
+            RefreshActiveOverlays()
+            RefreshOptionsPanel()
+        end)
+        b:SetPoint("TOPLEFT", panel, "TOPLEFT", 16 + (i - 1) * 190, -324)
+        panel.colorButtons[def.id] = b
+    end
+
+    local legend = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    legend:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -358)
+    legend:SetText("Smart palette:  |cffFF1F14Proc|r  |cffFFFFFFCooldown|r  |cffA64DFFDebuff/DoT|r  |cff338CFFBuff|r  |cffFFD933Rotation|r")
+
+    -- Glow Scale slider (template-free BackdropTemplate Slider)
+    local scaleLbl = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    scaleLbl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -394)
+    scaleLbl:SetText("|cffE5B842Glow Scale|r")
+
+    local sl = CreateFrame("Slider", nil, panel, "BackdropTemplate")
+    sl:SetSize(280, 14)
+    sl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -418)
+    sl:SetOrientation("HORIZONTAL")
+    sl:SetMinMaxValues(0.80, 2.00)
+    sl:SetValueStep(0.05)
+    if sl.SetObeyStepOnDrag then sl:SetObeyStepOnDrag(true) end
+    sl:SetBackdrop({
+        bgFile   = "Interface\\Buttons\\WHITE8x8",
+        edgeFile = "Interface\\Buttons\\WHITE8x8",
+        edgeSize = 1,
+    })
+    sl:SetBackdropColor(0.07, 0.09, 0.14, 0.95)
+    sl:SetBackdropBorderColor(0.32, 0.38, 0.48, 0.85)
+    local thumb = sl:CreateTexture(nil, "ARTWORK")
+    thumb:SetSize(12, 18)
+    thumb:SetColorTexture(0.95, 0.78, 0.28, 0.95)
+    sl:SetThumbTexture(thumb)
+
+    local scaleVal = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+    scaleVal:SetPoint("LEFT", sl, "RIGHT", 12, 0)
+    panel.scaleSlider = sl
+    panel.scaleVal = scaleVal
+
+    local minLbl = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+    minLbl:SetPoint("TOPLEFT", sl, "BOTTOMLEFT", 0, -4)
+    minLbl:SetText("0.80x")
+
+    local maxLbl = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+    maxLbl:SetPoint("TOPRIGHT", sl, "BOTTOMRIGHT", 0, -4)
+    maxLbl:SetText("2.00x")
+
+    sl:SetScript("OnValueChanged", function(_, value)
+        local rounded = math.floor(value * 20 + 0.5) / 20
+        if rounded < 0.80 then rounded = 0.80 end
+        if rounded > 2.00 then rounded = 2.00 end
+        if scaleVal then scaleVal:SetText(string.format("%.2fx", rounded)) end
+        if updatingOptionsUI then return end
+        local cfg = EnsureDB()
+        cfg.scale = rounded
+        RefreshActiveOverlays()
+        RefreshEmbeddedPreview()
+    end)
+
+    -- Live Embedded Preview box (to the right of Glow Scale slider)
+    local pBtn = CreateFrame("Button", nil, panel, "BackdropTemplate")
+    pBtn:SetSize(44, 44)
+    pBtn:SetPoint("TOPLEFT", panel, "TOPLEFT", 390, -396)
+    pBtn:SetBackdrop({
+        bgFile   = WHITE_TEX,
+        edgeFile = WHITE_TEX,
+        edgeSize = 1,
+    })
+    pBtn:SetBackdropColor(0.05, 0.06, 0.09, 1)
+    pBtn:SetBackdropBorderColor(0.32, 0.38, 0.48, 0.9)
+    local pIcon = pBtn:CreateTexture(nil, "ARTWORK")
+    pIcon:SetPoint("TOPLEFT", pBtn, "TOPLEFT", 2, -2)
+    pIcon:SetPoint("BOTTOMRIGHT", pBtn, "BOTTOMRIGHT", -2, 2)
+    pIcon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+    pIcon:SetTexture((GetActionTexture and GetActionTexture(1)) or "Interface\\Icons\\Spell_Shadow_ShadowBolt")
+    pBtn.iconTex = pIcon
+    pBtn:SetScript("OnClick", function()
+        local cfg = EnsureDB()
+        if cfg.colorMode == "smart" then
+            previewCycleIndex = (previewCycleIndex % #PREVIEW_CYCLE) + 1
+        end
+        HideOverlay(pBtn, "_gmd_panel_preview")
+        RefreshEmbeddedPreview()
+    end)
+    panel.previewBtn = pBtn
+
+    local pHint = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    pHint:SetPoint("LEFT", pBtn, "RIGHT", 16, 0)
+    pHint:SetJustifyH("LEFT")
+    pHint:SetText("Live Preview")
+    panel.previewHint = pHint
+
+    -- Reset button
+    local resetBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    resetBtn:SetSize(160, 24)
+    resetBtn:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -470)
+    resetBtn:SetText("Reset to Defaults")
+    resetBtn:SetScript("OnClick", function()
+        local cfg = EnsureDB()
+        cfg.enabled         = DEFAULTS.enabled
+        cfg.style           = DEFAULTS.style
+        cfg.scale           = DEFAULTS.scale
+        cfg.colorMode       = DEFAULTS.colorMode
+        cfg.startAnim       = DEFAULTS.startAnim
+        cfg.enemyTargetOnly = DEFAULTS.enemyTargetOnly
+        cfg.shimmerOverlay  = DEFAULTS.shimmerOverlay
+        cfg.missingBuffs    = DEFAULTS.missingBuffs
+        cfg.rangeIndicator  = DEFAULTS.rangeIndicator
+        if targetMaxDps and targetMaxDps.DestroyAllOverlays then
+            pcall(targetMaxDps.DestroyAllOverlays, targetMaxDps)
+        end
+        RefreshActiveOverlays()
+        RefreshOptionsPanel()
+        Print("Settings reset to defaults.")
+    end)
+
+    local previewBarsBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    previewBarsBtn:SetSize(160, 24)
+    previewBarsBtn:SetPoint("LEFT", resetBtn, "RIGHT", 12, 0)
+    previewBarsBtn:SetText("Preview on Bars (5s)")
+    previewBarsBtn:SetScript("OnClick", TriggerBarPreview)
+
+    panel:SetScript("OnShow", RefreshOptionsPanel)
+    panel:SetScript("OnHide", function()
+        if panel.previewBtn then
+            HideOverlay(panel.previewBtn, "_gmd_panel_preview")
+        end
+    end)
+    optionsPanel = panel
+
+    if _G.Settings and _G.Settings.RegisterCanvasLayoutCategory and _G.Settings.RegisterAddOnCategory then
+        local category = _G.Settings.RegisterCanvasLayoutCategory(panel, "Glowing MaxDps")
+        category.ID = "GlowingMaxDps"
+        _G.Settings.RegisterAddOnCategory(category)
+        blizzCategoryID = category:GetID()
+    elseif _G.InterfaceOptions_AddCategory then
+        _G.InterfaceOptions_AddCategory(panel)
+    end
+end
+
+local function HandleSlash(msg)
+    local cfg = EnsureDB()
+    local input = strtrim and strtrim(msg or "") or tostring(msg or "")
+    local cmd, arg = string.match(string.lower(input), "^(%S*)%s*(.*)$")
+
+    if cmd == "on" then
+        cfg.enabled = true
+        if targetMaxDps and targetMaxDps.DestroyAllOverlays then
+            pcall(targetMaxDps.DestroyAllOverlays, targetMaxDps)
+        end
+        RefreshOptionsPanel()
+        Print("Enabled (style: |cff38D975" .. cfg.style .. "|r, color: |cff38D975" .. cfg.colorMode .. "|r, scale: |cff38D975" .. string.format("%.2f", cfg.scale) .. "|r).")
+    elseif cmd == "off" then
+        cfg.enabled = false
+        HideAllOverlays(true)
+        RefreshOptionsPanel()
+        Print("Disabled — reverted to default MaxDps glows.")
+    elseif cmd == "style" then
+        if VALID_STYLES[arg] then
+            cfg.style = arg
+            RefreshActiveOverlays()
+            RefreshOptionsPanel()
+            Print("Style set to: |cff38D975" .. arg .. "|r")
+        else
+            Print("Valid styles: circling, clean, breathing, classic, brackets, pixel, ring, solid, starburst, shimmer (current: " .. cfg.style .. ")")
+        end
+    elseif cmd == "color" then
+        if VALID_COLOR_MODES[arg] then
+            cfg.colorMode = arg
+            RefreshActiveOverlays()
+            RefreshOptionsPanel()
+            Print("Color mode set to: |cff38D975" .. arg .. "|r")
+        else
+            Print("Valid color modes: maxdps, smart (current: " .. cfg.colorMode .. ")")
+        end
+    elseif cmd == "scale" then
+        local num = tonumber(arg)
+        if num and num >= 0.8 and num <= 2.0 then
+            cfg.scale = num
+            RefreshActiveOverlays()
+            RefreshOptionsPanel()
+            Print("Scale set to: |cff38D975" .. string.format("%.2f", num) .. "|r")
+        else
+            Print("Usage: /gmd scale <0.8-2.0> (current: " .. string.format("%.2f", cfg.scale) .. ")")
+        end
+    elseif cmd == "flash" then
+        if arg == "on" then
+            cfg.startAnim = true
+            RefreshOptionsPanel()
+            Print("Start flash: |cff38D975ON|r")
+        elseif arg == "off" then
+            cfg.startAnim = false
+            RefreshOptionsPanel()
+            Print("Start flash: |cffF56565OFF|r")
+        else
+            Print("Usage: /gmd flash on|off (current: " .. (cfg.startAnim and "on" or "off") .. ")")
+        end
+    elseif cmd == "target" then
+        if arg == "on" then
+            cfg.enemyTargetOnly = true
+            if not ShouldShowGlow() then HideAllOverlays() end
+            RefreshOptionsPanel()
+            Print("Only show with enemy target: |cff38D975ON|r")
+        elseif arg == "off" then
+            cfg.enemyTargetOnly = false
+            if targetMaxDps and targetMaxDps.rotationEnabled and targetMaxDps.InvokeNextSpell then
+                pcall(targetMaxDps.InvokeNextSpell, targetMaxDps)
+            end
+            RefreshOptionsPanel()
+            Print("Only show with enemy target: |cffF56565OFF|r")
+        else
+            Print("Usage: /gmd target on|off (current: " .. (cfg.enemyTargetOnly and "on" or "off") .. ")")
+        end
+    elseif cmd == "shimmer" then
+        if arg == "on" then
+            cfg.shimmerOverlay = true
+            RefreshActiveOverlays()
+            RefreshOptionsPanel()
+            Print("Mix Shimmer Sweep Overlay: |cff38D975ON|r")
+        elseif arg == "off" then
+            cfg.shimmerOverlay = false
+            RefreshActiveOverlays()
+            RefreshOptionsPanel()
+            Print("Mix Shimmer Sweep Overlay: |cffF56565OFF|r")
+        else
+            Print("Usage: /gmd shimmer on|off (current: " .. (cfg.shimmerOverlay and "on" or "off") .. ")")
+        end
+    elseif cmd == "buffs" then
+        if arg == "on" then
+            cfg.missingBuffs = true
+            UpdateMissingBuffGlows()
+            RefreshOptionsPanel()
+            Print("Missing self-buff reminders: |cff38D975ON|r")
+        elseif arg == "off" then
+            cfg.missingBuffs = false
+            ClearMissingBuffGlows()
+            RefreshOptionsPanel()
+            Print("Missing self-buff reminders: |cffF56565OFF|r")
+        else
+            Print("Usage: /gmd buffs on|off (current: " .. (cfg.missingBuffs and "on" or "off") .. ")")
+        end
+    elseif cmd == "range" then
+        if arg == "on" then
+            cfg.rangeIndicator = true
+            if UpdateOutOfRangeStates then UpdateOutOfRangeStates() end
+            RefreshOptionsPanel()
+            Print("Out-of-range indicator: |cff38D975ON|r")
+        elseif arg == "off" then
+            cfg.rangeIndicator = false
+            if UpdateOutOfRangeStates then UpdateOutOfRangeStates() end
+            RefreshOptionsPanel()
+            Print("Out-of-range indicator: |cffF56565OFF|r")
+        else
+            Print("Usage: /gmd range on|off (current: " .. (cfg.rangeIndicator and "on" or "off") .. ")")
+        end
+    elseif cmd == "preview" then
+        TriggerBarPreview()
+    elseif cmd == "options" or cmd == "config" then
+        OpenOptionsPanel()
+    else
+        local state = cfg.enabled and "|cff38D975ON|r" or "|cffF56565OFF|r"
+        local flashTxt = cfg.startAnim and "|cff38D975ON|r" or "|cffF56565OFF|r"
+        local tgtTxt = cfg.enemyTargetOnly and "|cff38D975ON|r" or "|cffF56565OFF|r"
+        local shimTxt = cfg.shimmerOverlay and "|cff38D975ON|r" or "|cffF56565OFF|r"
+        local buffTxt = cfg.missingBuffs and "|cff38D975ON|r" or "|cffF56565OFF|r"
+        local rangeTxt = cfg.rangeIndicator and "|cff38D975ON|r" or "|cffF56565OFF|r"
+        local hookTxt = hooked and "|cff38D975hooked|r" or "|cffF56565not found|r"
+        Print("Status: " .. state .. " | MaxDps: " .. hookTxt .. " | Style: " .. cfg.style .. " | Color: " .. cfg.colorMode .. " | Flash: " .. flashTxt .. " | ShimmerMix: " .. shimTxt .. " | Buffs: " .. buffTxt .. " | Range: " .. rangeTxt .. " | TargetOnly: " .. tgtTxt .. " | Scale: " .. string.format("%.2f", cfg.scale))
+        Print("Commands: /gmd on | off | style <name> | color maxdps|smart | flash on|off | shimmer on|off | buffs on|off | range on|off | target on|off | scale <0.8-2.0> | preview | options")
+    end
+end
+
+_G.SLASH_GLOWINGMAXDPS1 = "/gmd"
+_G.SLASH_GLOWINGMAXDPS2 = "/glowingmaxdps"
+_G.SlashCmdList["GLOWINGMAXDPS"] = HandleSlash
+
+local buffTicker = nil
+local rangeTicker = nil
+local evFrame = CreateFrame("Frame")
+evFrame:RegisterEvent("ADDON_LOADED")
+evFrame:RegisterEvent("PLAYER_LOGIN")
+evFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
+evFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
+evFrame:RegisterEvent("PLAYER_REGEN_DISABLED")
+evFrame:RegisterEvent("UNIT_AURA")
+evFrame:RegisterEvent("ACTIONBAR_SLOT_CHANGED")
+evFrame:RegisterEvent("ACTIONBAR_PAGE_CHANGED")
+evFrame:RegisterEvent("UPDATE_BONUS_ACTIONBAR")
+evFrame:RegisterEvent("SPELLS_CHANGED")
+evFrame:RegisterEvent("UNIT_PET")
+evFrame:RegisterEvent("PLAYER_ALIVE")
+evFrame:RegisterEvent("PLAYER_UNGHOST")
+evFrame:SetScript("OnEvent", function(self, event, arg1)
+    if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
+        EnsureDB()
+    elseif event == "PLAYER_LOGIN" then
+        EnsureDB()
+        local ok = HookMaxDps()
+        if not ok then
+            local st = GetMaxDpsStatus()
+            if st == "missing" then
+                Print("|cffF56565Warning:|r MaxDps is not installed. Please install MaxDps for Glowing MaxDps to work.")
+            elseif st == "disabled" then
+                Print("|cffF56565Warning:|r MaxDps is disabled. Enable MaxDps in your AddOns list and /reload.")
+            else
+                Print("|cffF56565Warning:|r MaxDps could not be hooked — make sure MaxDps is enabled and up to date.")
+            end
+        end
+        RegisterOptionsPanel()
+        UpdateMissingBuffGlows()
+        if not buffTicker and C_Timer and C_Timer.NewTicker then
+            buffTicker = C_Timer.NewTicker(1.0, function()
+                UpdateMissingBuffGlows()
+            end)
+        end
+        if not rangeTicker and C_Timer and C_Timer.NewTicker then
+            rangeTicker = C_Timer.NewTicker(0.20, function()
+                UpdateOutOfRangeStates()
+            end)
+        end
+        self:UnregisterEvent("PLAYER_LOGIN")
+    elseif event == "UNIT_AURA" then
+        if arg1 == "player" then
+            UpdateMissingBuffGlows()
+        end
+    elseif event == "ACTIONBAR_SLOT_CHANGED" or event == "ACTIONBAR_PAGE_CHANGED" or event == "UPDATE_BONUS_ACTIONBAR"
+        or event == "SPELLS_CHANGED" or event == "PLAYER_ALIVE" or event == "PLAYER_UNGHOST" then
+        UpdateMissingBuffGlows()
+    elseif event == "UNIT_PET" then
+        if arg1 == "player" then
+            UpdateMissingBuffGlows()
+        end
+    elseif event == "PLAYER_REGEN_DISABLED" then
+        ClearBarPreview()
+        UpdateMissingBuffGlows()
+    elseif event == "PLAYER_TARGET_CHANGED" or event == "PLAYER_REGEN_ENABLED" then
+        local cfg = EnsureDB()
+        if cfg.enabled and cfg.enemyTargetOnly then
+            if not ShouldShowGlow() then
+                HideAllOverlays()
+            elseif targetMaxDps and targetMaxDps.rotationEnabled and targetMaxDps.InvokeNextSpell then
+                pcall(targetMaxDps.InvokeNextSpell, targetMaxDps)
+            end
+        end
+        UpdateMissingBuffGlows()
+    end
+end)

@@ -1,0 +1,11 @@
+## Interface: 16001
+## AllowLoadGameType: camelot
+## Title: Glowing MaxDps
+## Notes: Replaces MaxDps ring overlays with GPU-accelerated Glowing Bars-style animations (clean, breathing, classic). Zero external libraries.
+## Author: Voyager / old guys
+## Version: 1.0.0
+## OptionalDeps: MaxDps
+## SavedVariables: GlowingMaxDpsDB
+## DefaultState: enabled
+
+GlowingMaxDps.lua
