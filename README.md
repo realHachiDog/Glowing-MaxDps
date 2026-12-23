@@ -1,59 +1,104 @@
 # Glowing MaxDps
 
-GPU-accelerated **Glowing Bars**-style action bar glow skin, smart color classification, out-of-range indicator, and missing self-buff reminders for **MaxDps** on **WoW: Forever (`16001`)**.
+Give **[MaxDps Rotation Helper](https://www.curseforge.com/wow/addons/maxdps-rotation-helper)** crisp, modern **Glowing Bars**-style action bar animations, smart color coding, out-of-range warnings, and missing buff reminders — built specifically for **World of Warcraft: Forever (`16001`)**.
 
-Pure Lua 5.1 — **zero external libraries**, non-invasive hooking (never modifies MaxDps files).
+Just install it alongside MaxDps and play. It works right out of the box with zero extra libraries and never modifies MaxDps's own files.
+
+---
 
 ## Features
 
-- **10 Glow Styles** (lazily created per style, mostly GPU `AnimationGroup`s):
-  - `circling` *(default)* — exact Blizzard `ActionButtonSpellAlertTemplate` (`ProcStartAnim` → `UI-HUD-ActionBar-Proc-Loop-Flipbook`, optional start flash with anti-reflash protection on cast/ticks).
-  - `clean` — `rotationhelper_ants_flipbook` (6×5, 30 frames).
-  - `breathing` — soft `UI-TargetingFrame-Stealable` border pulsing `1.0 ↔ 0.45`.
-  - `classic` — `IconAlert` soft square + `IconAlertAnts` 256×256 sheet march.
-  - `brackets` — 4 minimal L-shaped corners with subtle GPU scale + alpha breathing.
-  - `pixel` — crisp 1px base border + 8 orbiting bright dash segments.
-  - `ring` — native round button border + halo for circular/ConsolePort bars.
-  - `solid` — crisp 2px border with gentle alpha pulse.
-  - `starburst` — dual counter-rotating `star4` halos.
-  - `shimmer` — 1.5px border with diagonal light sheen sweeping across.
-- **Mixable Shimmer Sweep Overlay** — layer the clipped diagonal shimmer sheen on top of any other glow style.
-- **Color Modes:**
-  - `smart` *(default)* — Glowing Bars palette:
-    - **Red** — Proc (`IsSpellOverlayed`)
-    - **White** — Cooldown (`>= 20s` base CD or MaxDps cooldown highlight)
-    - **Purple** — Debuff / DoT (`MaxDps.DOTS` or harmful spell with `duration >= 6s`)
-    - **Blue** — Buff / Helpful spell
-    - **Orange** — Missing Weapon Buff
-    - **Gold** — Default rotation ability
-  - `maxdps` — uses MaxDps's own `highlightColor` / `cooldownColor`.
-- **Out-of-Range Indicator** — secret-safe action/spell range check pauses the active glow animation, turns it crimson red, and pulses alpha (`0.90 ↔ 0.28`) until you move back into range.
-- **Missing Self-Buff Reminders** — rank-agnostic, secret-value safe reminders across all 9 WoW: Forever classes (Warlock, Mage, Priest, Druid, Paladin, Shaman, Hunter, Warrior, Rogue) with out-of-combat `expirationTime` caching and `UNIT_SPELLCAST_SUCCEEDED` in-combat tracking. Supports Blizzard bars, Bartender4, Dominos, ElvUI, and macros.
-- **Missing Weapon Buff Reminders** — orange reminders for Warlock (`Spellstone`, `Firestone`), Shaman imbues (`Flametongue`, `Rockbiter`, `Frostbrand`, `Windfury`), and Rogue MH/OH poisons via `C_Item.GetWeaponEnchantInfo` (`Imbue` type) with 30s expiry warning and spell/item/macro matching.
-- **Enemy Target Filter** — hides rotation glows out of combat unless targeting a living attackable enemy (missing self-buff and weapon buff reminders stay visible).
-- **Live Preview & 5s Bar Preview** — embedded clickable preview icon inside Options + `Preview on Bars (5s)` button to test styles on up to 5 action buttons.
-- **Friendly Diagnostics** — loads via `OptionalDeps: MaxDps` and prints a clear chat warning if MaxDps is missing, disabled, or not loaded.
+- **10 Customizable Glow Styles** — Choose between **Circling** *(default)*, **Clean**, **Breathing**, **Classic**, **Brackets**, **Pixel**, **Ring**, **Solid**, **Starburst**, and **Shimmer**, plus adjust the glow size to fit your UI.
+- **Mixable Shimmer Overlay** — Add a sleek diagonal light sweep on top of any glow style for extra visibility.
+- **Smart Color Coding** *(or keep MaxDps's own colors)* — Instantly tell why an ability is highlighted:
+  - **Gold** — Regular rotation ability
+  - **Red** — Active proc
+  - **White** — Major cooldown
+  - **Purple** — DoT or debuff
+  - **Blue** — Buff / missing self-buff
+  - **Orange** — Missing weapon buff
+- **Instant Openers Out of Combat** — Automatically enables MaxDps out of combat so you immediately see your opener when targeting an enemy, while keeping your bars clutter-free when you don't have a hostile target.
+- **Out-of-Range Indicator** — Freezes the animation and pulses crimson red whenever your target is too far away.
+- **Missing Self-Buff Reminders** — Blue highlights on your action bars when an important class buff drops (supports all 9 classes, Blizzard bars, Bartender4, Dominos, ElvUI, and macros).
+- **Missing Weapon Buff Reminders** — Orange highlights for Warlock **Spellstone / Firestone**, Shaman **weapon imbues**, and Rogue **poisons**, including a 30-second refresh warning before they expire.
+- **Built-in Options & Live Preview** — Open **ESC → Options → AddOns → Glowing MaxDps** (or type `/gmd options`) to tweak every setting with a clickable live preview and a 5-second **Preview on Bars** button.
 
-## Options & Slash Commands
+---
 
-Open via **ESC → Options → AddOns → Glowing MaxDps** or `/gmd options`.
+## Requirements
+
+- **[MaxDps Rotation Helper](https://www.curseforge.com/wow/addons/maxdps-rotation-helper)** (plus your class module)
+- **World of Warcraft: Forever**
+
+---
+
+## Quick Slash Commands
 
 | Command | Description |
 | --- | --- |
-| `/gmd` | Print current status and command list |
-| `/gmd on` \| `off` | Enable/disable (falls back to default MaxDps glows when off) |
+| `/gmd` | Print current status and all available toggles |
+| `/gmd options` | Open the settings panel |
+| `/gmd preview` | Preview your active glow style on your action bars for 5 seconds |
 | `/gmd style <name>` | Switch style (`circling`, `clean`, `breathing`, `classic`, `brackets`, `pixel`, `ring`, `solid`, `starburst`, `shimmer`) |
-| `/gmd color maxdps\|smart` | Switch color mode |
-| `/gmd flash on\|off` | Toggle `ProcStartAnim` flash for `circling` |
+| `/gmd color smart\|maxdps` | Switch between Smart colors and MaxDps colors |
+| `/gmd on` \| `off` | Toggle Glowing MaxDps on or off |
+| `/gmd opener on\|off` | Toggle Auto-Enable MaxDps Out of Combat (aliases: `autostart`, `ooc`) |
+| `/gmd flash on\|off` | Toggle start flash for `circling` |
 | `/gmd shimmer on\|off` | Toggle mixable Shimmer Sweep Overlay |
 | `/gmd buffs on\|off` | Toggle Missing Self-Buff Reminders |
 | `/gmd weapon on\|off` | Toggle Missing Weapon Buff Reminders |
-| `/gmd buffsdebug` | Print buff, aura, cache, and weapon imbue diagnostics |
 | `/gmd range on\|off` | Toggle Out-of-Range Indicator |
 | `/gmd target on\|off` | Toggle Only Show With Enemy Target |
 | `/gmd scale <0.8-2.0>` | Adjust glow scale (default `1.45`) |
-| `/gmd preview` | Preview current style on up to 5 visible bar buttons for 5s |
-| `/gmd options` | Open Blizzard Options panel |
+| `/gmd buffsdebug` | Print buff, aura, cache, and weapon imbue diagnostics |
+
+---
+
+## Community & Support
+
+Have a bug report, feature idea, or question? Join the Discord community:
+**[Join our Discord](https://discord.gg/VtCWJR33hV)**
+
+---
+
+<details>
+<summary>Developer API (<code>_G.GlowingMaxDpsAPI</code>)</summary>
+
+Other rotation helpers, addons, or WeakAuras can reuse all 10 glow styles, the Shimmer Sweep Overlay, Smart color palette, and Out-of-Range indicator directly — even if **MaxDps** is not installed.
+
+```lua
+local api = _G.GlowingMaxDpsAPI
+if api then
+    -- Inherits the user's active style, scale, shimmer mix, and OOR settings
+    api:ShowGlow(ActionButton1, "MyAddon", { spellId = 686 })
+
+    -- Or override individual options
+    api:ShowGlow(ActionButton2, "MyAddon", {
+        style = "pixel",
+        color = { 0.2, 0.9, 0.5, 0.95 },
+        shimmer = true,
+        rangeCheck = false,
+    })
+
+    -- Hide one button or clear all glows owned by your key
+    api:HideGlow(ActionButton1, "MyAddon")
+    api:HideAll("MyAddon")
+end
+```
+
+| Method | Description |
+| --- | --- |
+| `api:ShowGlow(button, key, opts)` | Show a namespaced glow (`opts`: `{ style, color, spellId, overlayType, scale, shimmer, startFlash, rangeCheck }`) |
+| `api:HideGlow(button, key)` | Hide a specific glow owned by `key` |
+| `api:HideAll(key)` | Clear all glows owned by `key` (or all external glows when `key == nil`) |
+| `api:IsGlowing(button, key)` | Return whether the namespaced glow is currently shown |
+| `api:GetVersion()` | Return `apiVersion, addonVersion` (e.g. `1, "1.0.0"`) |
+| `api:GetStyles()` | Return a fresh list of all 10 style names |
+| `api:GetSettings()` | Return a read-only copy of the user's current settings |
+| `api:ResolveSmartColor(spellId, overlayType)` | Return Smart palette `r, g, b, a` for a spell |
+| `api:OpenOptions()` | Open the Blizzard Options panel |
+
+</details>
 
 ## License
 

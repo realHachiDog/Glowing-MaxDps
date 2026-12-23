@@ -13,6 +13,7 @@ local DEFAULTS = {
     missingBuffs    = true,       -- Show blue Glowing Bars-style reminders for missing self-buffs
     weaponBuffs     = true,       -- Show orange reminders for missing weapon buffs (Spellstone, Firestone, Imbues, Poisons)
     rangeIndicator  = true,       -- Freeze & pulse red when current target is out of range
+    forceOutOfCombat = true,      -- Force MaxDps onCombatEnter=false and auto-start rotation out of combat
 }
 
 local VALID_STYLES = {
@@ -104,6 +105,7 @@ local function EnsureDB()
     if db.missingBuffs == nil then db.missingBuffs = DEFAULTS.missingBuffs end
     if db.weaponBuffs == nil then db.weaponBuffs = DEFAULTS.weaponBuffs end
     if db.rangeIndicator == nil then db.rangeIndicator = DEFAULTS.rangeIndicator end
+    if db.forceOutOfCombat == nil then db.forceOutOfCombat = DEFAULTS.forceOutOfCombat end
     if not VALID_STYLES[db.style] then db.style = DEFAULTS.style end
     if not VALID_COLOR_MODES[db.colorMode] then db.colorMode = DEFAULTS.colorMode end
     local sc = tonumber(db.scale)
@@ -1014,11 +1016,26 @@ end
 
 local IsOverlayOutOfRange, ApplyOutOfRangeVisual, UpdateOutOfRangeStates
 
-local function ShowOverlay(button, id, overlayType, color, alpha, spellId, forceColor)
+local function ShowOverlay(button, id, overlayType, color, alpha, spellId, forceColor, overrides)
     local cfg = EnsureDB()
     local overlay = GetOrCreateOverlay(button, id)
-    local style = cfg.style
+    local style = (overrides and overrides.style and VALID_STYLES[overrides.style]) and overrides.style or cfg.style
     local scale = cfg.scale
+    if overrides and overrides.scale ~= nil then
+        local ovScale = tonumber(overrides.scale)
+        if ovScale then
+            scale = math.max(0.8, math.min(2.0, ovScale))
+        end
+    end
+    local useShimmer = cfg.shimmerOverlay
+    if overrides and overrides.shimmer ~= nil then
+        useShimmer = overrides.shimmer and true or false
+    end
+    local allowFlash = cfg.startAnim
+    if overrides and overrides.startFlash ~= nil then
+        allowFlash = overrides.startFlash and true or false
+    end
+    local checkRange = not (overrides and overrides.rangeCheck == false)
     local targetLayer = GetOrCreateStyleLayer(overlay, style)
     local r, g, b, a
     if type(forceColor) == "table" then
@@ -1040,7 +1057,7 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
                 if not wasShown then
                     local sameNext = (id == "next" and button == lastNextButton and (now - lastNextTime) < 4.0)
                     local recentBlink = (overlay._lastHiddenAt ~= nil and (now - overlay._lastHiddenAt) < 1.2)
-                    local shouldFlash = cfg.startAnim and (id ~= "_gmd_missing_buff") and (id ~= "_gmd_missing_weapon_buff") and (not sameNext) and (not recentBlink)
+                    local shouldFlash = allowFlash and (id ~= "_gmd_missing_buff") and (id ~= "_gmd_missing_weapon_buff") and (not sameNext) and (not recentBlink)
                     layer:Show()
                     StartCirclingAlert(layer, shouldFlash)
                 else
@@ -1064,7 +1081,7 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
         end
     end
 
-    if cfg.shimmerOverlay and style ~= "shimmer" then
+    if useShimmer and style ~= "shimmer" then
         local fx = overlay.shimmerFx
         if not fx then
             fx = BuildShimmerFx(overlay, button)
@@ -1100,7 +1117,7 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
     end
 
     local isOor = false
-    if IsOverlayOutOfRange then
+    if checkRange and IsOverlayOutOfRange then
         isOor = IsOverlayOutOfRange(button, spellId, id)
     end
     if ApplyOutOfRangeVisual then
@@ -1115,6 +1132,7 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
         alpha       = alpha,
         spellId     = spellId,
         forceColor  = forceColor,
+        overrides   = overrides,
         layer       = targetLayer,
         r           = r,
         g           = g,
@@ -1171,7 +1189,8 @@ local function HideAllOverlays(includeBuffs)
     for i = 1, #allOverlays do
         local ov = allOverlays[i]
         local info = activeMap[ov]
-        if (not includeBuffs) and info and (info.id == BUFF_OVERLAY_ID or info.id == WEAPON_BUFF_OVERLAY_ID) then
+        local isExt = info and type(info.id) == "string" and string.sub(info.id, 1, 4) == "ext:"
+        if (not includeBuffs) and info and (info.id == BUFF_OVERLAY_ID or info.id == WEAPON_BUFF_OVERLAY_ID or isExt) then
             nextActive[ov] = info
         else
             ov._lastHiddenAt = now
@@ -1207,7 +1226,7 @@ local function RefreshActiveOverlays()
     end
     for i = 1, #snapshot do
         local info = snapshot[i]
-        ShowOverlay(info.button, info.id, info.overlayType, info.color, info.alpha, info.spellId, info.forceColor)
+        ShowOverlay(info.button, info.id, info.overlayType, info.color, info.alpha, info.spellId, info.forceColor, info.overrides)
     end
     if UpdateMissingBuffGlows then
         UpdateMissingBuffGlows()
@@ -1395,7 +1414,8 @@ UpdateOutOfRangeStates = function()
     if not cfg.enabled then return end
     if next(activeMap) == nil then return end
     for ov, info in pairs(activeMap) do
-        if info.id ~= BUFF_OVERLAY_ID and info.id ~= WEAPON_BUFF_OVERLAY_ID and info.id ~= "_gmd_panel_preview" and info.id ~= "_gmd_bar_preview" then
+        local skipRange = info.overrides and info.overrides.rangeCheck == false
+        if (not skipRange) and info.id ~= BUFF_OVERLAY_ID and info.id ~= WEAPON_BUFF_OVERLAY_ID and info.id ~= "_gmd_panel_preview" and info.id ~= "_gmd_bar_preview" then
             local oor = IsOverlayOutOfRange(info.button, info.spellId, info.id)
             if oor ~= info.isOor then
                 info.isOor = oor
@@ -2335,6 +2355,41 @@ local function HookMaxDps()
     return true
 end
 
+local function ApplyForceOutOfCombat(allowDisable)
+    local cfg = EnsureDB()
+    if not cfg.enabled then return end
+    if not (targetMaxDps and targetMaxDps.db and targetMaxDps.db.global) then return end
+    if targetMaxDps.db.global.enabled == false then return end
+
+    if cfg.forceOutOfCombat then
+        targetMaxDps.db.global.onCombatEnter = false
+        if not targetMaxDps.rotationEnabled then
+            if targetMaxDps.UpdateSpellsAndTalents then
+                pcall(targetMaxDps.UpdateSpellsAndTalents, targetMaxDps)
+            end
+            if targetMaxDps.InitRotations then
+                pcall(targetMaxDps.InitRotations, targetMaxDps, true)
+            end
+            if targetMaxDps.EnableRotation then
+                pcall(targetMaxDps.EnableRotation, targetMaxDps)
+            end
+        end
+        if not ShouldShowGlow() then
+            HideAllOverlays(false)
+        elseif targetMaxDps.rotationEnabled and targetMaxDps.InvokeNextSpell then
+            pcall(targetMaxDps.InvokeNextSpell, targetMaxDps)
+        end
+    elseif allowDisable then
+        targetMaxDps.db.global.onCombatEnter = true
+        if not (UnitAffectingCombat and UnitAffectingCombat("player")) then
+            if targetMaxDps.rotationEnabled and targetMaxDps.DisableRotation then
+                pcall(targetMaxDps.DisableRotation, targetMaxDps)
+            end
+            HideAllOverlays(false)
+        end
+    end
+end
+
 local optionsPanel = nil
 local blizzCategoryID = nil
 local updatingOptionsUI = false
@@ -2536,6 +2591,9 @@ local function RefreshOptionsPanel()
     if optionsPanel.rangeCB then
         optionsPanel.rangeCB:SetChecked(cfg.rangeIndicator and true or false)
     end
+    if optionsPanel.forceOutOfCombatCB then
+        optionsPanel.forceOutOfCombatCB:SetChecked(cfg.forceOutOfCombat and true or false)
+    end
 
     if optionsPanel.styleButtons then
         for id, btn in pairs(optionsPanel.styleButtons) do
@@ -2654,6 +2712,7 @@ local function RegisterOptionsPanel()
             if targetMaxDps and targetMaxDps.DestroyAllOverlays then
                 pcall(targetMaxDps.DestroyAllOverlays, targetMaxDps)
             end
+            ApplyForceOutOfCombat(false)
         else
             HideAllOverlays(true)
         end
@@ -2770,10 +2829,10 @@ local function RegisterOptionsPanel()
     wpCB:SetPoint("TOPLEFT", panel, "TOPLEFT", 14, -180)
     local wpLbl = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     wpLbl:SetPoint("LEFT", wpCB, "RIGHT", 6, 0)
-    wpLbl:SetText("Missing Weapon Buff Reminders  |cff94A3B8(Spellstone, Firestone, Imbues, Poisons)|r")
+    wpLbl:SetText("Missing Weapon Buff Reminders")
     local wpHit = CreateFrame("Button", nil, panel)
     wpHit:SetPoint("LEFT", wpCB, "RIGHT", 0, 0)
-    wpHit:SetSize(440, 26)
+    wpHit:SetSize(210, 26)
     wpHit:SetScript("OnClick", function() wpCB:Click() end)
     wpCB:SetScript("OnClick", function(self)
         local cfg = EnsureDB()
@@ -2784,6 +2843,25 @@ local function RegisterOptionsPanel()
         RefreshOptionsPanel()
     end)
     panel.weaponBuffsCB = wpCB
+
+    -- Auto-Enable MaxDps Out of Combat checkbox (column 2, row 4)
+    local oocCB = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+    oocCB:SetSize(26, 26)
+    oocCB:SetPoint("TOPLEFT", panel, "TOPLEFT", 280, -180)
+    local oocLbl = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    oocLbl:SetPoint("LEFT", oocCB, "RIGHT", 6, 0)
+    oocLbl:SetText("Auto-Enable MaxDps Out of Combat")
+    local oocHit = CreateFrame("Button", nil, panel)
+    oocHit:SetPoint("LEFT", oocCB, "RIGHT", 0, 0)
+    oocHit:SetSize(230, 26)
+    oocHit:SetScript("OnClick", function() oocCB:Click() end)
+    oocCB:SetScript("OnClick", function(self)
+        local cfg = EnsureDB()
+        cfg.forceOutOfCombat = self:GetChecked() and true or false
+        ApplyForceOutOfCombat(true)
+        RefreshOptionsPanel()
+    end)
+    panel.forceOutOfCombatCB = oocCB
 
     -- Glow Style section (2 rows of 5)
     local styleLbl = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
@@ -2939,7 +3017,9 @@ local function RegisterOptionsPanel()
         cfg.shimmerOverlay  = DEFAULTS.shimmerOverlay
         cfg.missingBuffs    = DEFAULTS.missingBuffs
         cfg.weaponBuffs     = DEFAULTS.weaponBuffs
-        cfg.rangeIndicator  = DEFAULTS.rangeIndicator
+        cfg.rangeIndicator   = DEFAULTS.rangeIndicator
+        cfg.forceOutOfCombat = DEFAULTS.forceOutOfCombat
+        ApplyForceOutOfCombat(true)
         if targetMaxDps and targetMaxDps.DestroyAllOverlays then
             pcall(targetMaxDps.DestroyAllOverlays, targetMaxDps)
         end
@@ -2982,6 +3062,7 @@ local function HandleSlash(msg)
         if targetMaxDps and targetMaxDps.DestroyAllOverlays then
             pcall(targetMaxDps.DestroyAllOverlays, targetMaxDps)
         end
+        ApplyForceOutOfCombat(false)
         RefreshOptionsPanel()
         Print("Enabled (style: |cff38D975" .. cfg.style .. "|r, color: |cff38D975" .. cfg.colorMode .. "|r, scale: |cff38D975" .. string.format("%.2f", cfg.scale) .. "|r).")
     elseif cmd == "off" then
@@ -3134,6 +3215,20 @@ local function HandleSlash(msg)
         else
             Print("Usage: /gmd range on|off (current: " .. (cfg.rangeIndicator and "on" or "off") .. ")")
         end
+    elseif cmd == "opener" or cmd == "autostart" or cmd == "ooc" then
+        if arg == "on" then
+            cfg.forceOutOfCombat = true
+            ApplyForceOutOfCombat(true)
+            RefreshOptionsPanel()
+            Print("Auto-enable MaxDps out of combat: |cff38D975ON|r")
+        elseif arg == "off" then
+            cfg.forceOutOfCombat = false
+            ApplyForceOutOfCombat(true)
+            RefreshOptionsPanel()
+            Print("Auto-enable MaxDps out of combat: |cffF56565OFF|r")
+        else
+            Print("Usage: /gmd opener on|off (current: " .. (cfg.forceOutOfCombat and "on" or "off") .. ")")
+        end
     elseif cmd == "preview" then
         TriggerBarPreview()
     elseif cmd == "options" or cmd == "config" then
@@ -3146,9 +3241,10 @@ local function HandleSlash(msg)
         local buffTxt = cfg.missingBuffs and "|cff38D975ON|r" or "|cffF56565OFF|r"
         local wpTxt = cfg.weaponBuffs and "|cff38D975ON|r" or "|cffF56565OFF|r"
         local rangeTxt = cfg.rangeIndicator and "|cff38D975ON|r" or "|cffF56565OFF|r"
+        local oocTxt = cfg.forceOutOfCombat and "|cff38D975ON|r" or "|cffF56565OFF|r"
         local hookTxt = hooked and "|cff38D975hooked|r" or "|cffF56565not found|r"
-        Print("Status: " .. state .. " | MaxDps: " .. hookTxt .. " | Style: " .. cfg.style .. " | Color: " .. cfg.colorMode .. " | Flash: " .. flashTxt .. " | ShimmerMix: " .. shimTxt .. " | Buffs: " .. buffTxt .. " | Weapon: " .. wpTxt .. " | Range: " .. rangeTxt .. " | TargetOnly: " .. tgtTxt .. " | Scale: " .. string.format("%.2f", cfg.scale))
-        Print("Commands: /gmd on | off | style <name> | color maxdps|smart | flash on|off | shimmer on|off | buffs on|off | weapon on|off | range on|off | target on|off | scale <0.8-2.0> | preview | options")
+        Print("Status: " .. state .. " | MaxDps: " .. hookTxt .. " | Style: " .. cfg.style .. " | Color: " .. cfg.colorMode .. " | Flash: " .. flashTxt .. " | ShimmerMix: " .. shimTxt .. " | Buffs: " .. buffTxt .. " | Weapon: " .. wpTxt .. " | Range: " .. rangeTxt .. " | TargetOnly: " .. tgtTxt .. " | Opener: " .. oocTxt .. " | Scale: " .. string.format("%.2f", cfg.scale))
+        Print("Commands: /gmd on | off | style <name> | color maxdps|smart | flash on|off | shimmer on|off | buffs on|off | weapon on|off | range on|off | target on|off | opener on|off | scale <0.8-2.0> | preview | options")
     end
 end
 
@@ -3189,6 +3285,13 @@ evFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3)
                 Print("|cffF56565Warning:|r MaxDps is disabled. Enable MaxDps in your AddOns list and /reload.")
             else
                 Print("|cffF56565Warning:|r MaxDps could not be hooked — make sure MaxDps is enabled and up to date.")
+            end
+        else
+            ApplyForceOutOfCombat(false)
+            if C_Timer and C_Timer.After then
+                C_Timer.After(1.5, function()
+                    ApplyForceOutOfCombat(false)
+                end)
             end
         end
         RegisterOptionsPanel()
@@ -3306,3 +3409,153 @@ evFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3)
         UpdateMissingWeaponBuffGlows()
     end
 end)
+
+-- ============================================================================
+-- Public Developer API (_G.GlowingMaxDpsAPI)
+-- Allows any rotation helper, WeakAura, or addon to reuse Glowing MaxDps glows
+-- without requiring MaxDps to be installed.
+-- ============================================================================
+local API_VERSION   = 1
+local ADDON_VERSION = "1.0.0"
+
+local function NormalizeExtKey(key)
+    if key == nil or key == "" then return "ext:default" end
+    return "ext:" .. tostring(key)
+end
+
+local function ExtractColorTable(c)
+    if type(c) ~= "table" then return nil end
+    if type(c.r) == "number" or type(c.g) == "number" or type(c.b) == "number" then
+        return { c.r or 1, c.g or 0.85, c.b or 0.2, c.a or GLOW_ALPHA }
+    end
+    if type(c[1]) == "number" or type(c[2]) == "number" or type(c[3]) == "number" then
+        return { c[1] or 1, c[2] or 0.85, c[3] or 0.2, c[4] or GLOW_ALPHA }
+    end
+    return nil
+end
+
+local function ComputeSmartColor(spellId, overlayType)
+    local c = SMART_COLORS.default
+    if IsSpellProcced(spellId) then
+        c = SMART_COLORS.proc
+    elseif overlayType == "cooldown" or GetBaseCooldownMs(spellId) >= 20000 then
+        c = SMART_COLORS.cooldown
+    elseif IsTrackedDotOrDebuff(targetMaxDps, spellId) then
+        c = SMART_COLORS.debuff
+    elseif spellId and (
+        (targetMaxDps and type(targetMaxDps.SHORT_BUFFS) == "table" and targetMaxDps.SHORT_BUFFS[spellId]) or
+        (IsHelpful(spellId) and not IsHarmful(spellId))
+    ) then
+        c = SMART_COLORS.buff
+    end
+    return c[1], c[2], c[3], GLOW_ALPHA
+end
+
+local PublicAPI = {
+    version      = API_VERSION,
+    addonVersion = ADDON_VERSION,
+}
+
+function PublicAPI:GetVersion()
+    return API_VERSION, ADDON_VERSION
+end
+
+function PublicAPI:GetStyles()
+    return {
+        "circling",
+        "clean",
+        "breathing",
+        "classic",
+        "brackets",
+        "pixel",
+        "ring",
+        "solid",
+        "starburst",
+        "shimmer",
+    }
+end
+
+function PublicAPI:GetSettings()
+    local cfg = EnsureDB()
+    return {
+        enabled         = cfg.enabled,
+        style           = cfg.style,
+        scale           = cfg.scale,
+        colorMode       = cfg.colorMode,
+        startAnim       = cfg.startAnim,
+        shimmerOverlay  = cfg.shimmerOverlay,
+        enemyTargetOnly = cfg.enemyTargetOnly,
+        missingBuffs    = cfg.missingBuffs,
+        weaponBuffs      = cfg.weaponBuffs,
+        rangeIndicator   = cfg.rangeIndicator,
+        forceOutOfCombat = cfg.forceOutOfCombat,
+    }
+end
+
+function PublicAPI:ResolveSmartColor(spellId, overlayType)
+    return ComputeSmartColor(spellId, overlayType)
+end
+
+function PublicAPI:ShowGlow(button, key, opts)
+    if type(button) ~= "table" then return false end
+    local extId = NormalizeExtKey(key)
+    local o = (type(opts) == "table") and opts or nil
+    local spellId     = o and tonumber(o.spellId) or nil
+    local overlayType = o and o.overlayType or "normal"
+    local forceColor  = o and ExtractColorTable(o.color) or nil
+
+    if (not forceColor) and (o == nil or o.color == nil) then
+        local r, g, b, a = ComputeSmartColor(spellId, overlayType)
+        forceColor = { r, g, b, a }
+    end
+
+    local overrides = nil
+    if o and (o.style ~= nil or o.scale ~= nil or o.shimmer ~= nil or o.startFlash ~= nil or o.rangeCheck ~= nil) then
+        overrides = {
+            style      = o.style,
+            scale      = o.scale,
+            shimmer    = o.shimmer,
+            startFlash = o.startFlash,
+            rangeCheck = o.rangeCheck,
+        }
+    end
+
+    ShowOverlay(button, extId, overlayType, nil, nil, spellId, forceColor, overrides)
+    return true
+end
+
+function PublicAPI:HideGlow(button, key)
+    if type(button) ~= "table" then return end
+    HideOverlay(button, NormalizeExtKey(key))
+end
+
+function PublicAPI:HideAll(key)
+    local targetId = (key ~= nil and key ~= "") and ("ext:" .. tostring(key)) or nil
+    local toHide = {}
+    for _, info in pairs(activeMap) do
+        if type(info.id) == "string" then
+            if targetId then
+                if info.id == targetId then
+                    toHide[#toHide + 1] = info
+                end
+            elseif string.sub(info.id, 1, 4) == "ext:" then
+                toHide[#toHide + 1] = info
+            end
+        end
+    end
+    for i = 1, #toHide do
+        HideOverlay(toHide[i].button, toHide[i].id)
+    end
+end
+
+function PublicAPI:IsGlowing(button, key)
+    if type(button) ~= "table" or not button._gmdOverlays then return false end
+    local ov = button._gmdOverlays[NormalizeExtKey(key)]
+    return (ov and ov.IsShown and ov:IsShown()) and true or false
+end
+
+function PublicAPI:OpenOptions()
+    OpenOptionsPanel()
+end
+
+_G.GlowingMaxDpsAPI = PublicAPI

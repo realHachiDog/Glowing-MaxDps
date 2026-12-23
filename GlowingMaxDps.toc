@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## AllowLoadGameType: camelot
 ## Title: Glowing MaxDps
-## Notes: Replaces MaxDps ring overlays with GPU-accelerated Glowing Bars-style animations (clean, breathing, classic). Zero external libraries.
+## Notes: Replaces MaxDps overlays with 10 GPU-accelerated Glowing Bars-style animations, smart colors, range warning, and missing buff reminders.
 ## Author: Voyager / old guys
 ## Version: 1.0.0
 ## OptionalDeps: MaxDps

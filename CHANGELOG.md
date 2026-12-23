@@ -14,3 +14,5 @@
 - `Only Show With Enemy Target` filter out of combat.
 - Native Blizzard Options panel with embedded clickable `Live Preview`, `Preview on Bars (5s)` button, `/gmd buffsdebug` diagnostics, and full `/gmd` slash commands.
 - Fixed Lua 5.1 multi-return `UnitClass` bug (`GetPlayerClassFile()`), hardened `secret` aura scanning, and updated `16001` action slot detection order (`GetPagedID` → `CalculateAction` → `btn.action` → `GetAttribute`).
+- Added `Auto-Enable MaxDps Out of Combat` (`forceOutOfCombat`, default `true`), automatically setting MaxDps `onCombatEnter = false` and starting rotation tracking on login so openers appear out of combat without manual `/maxdps` configuration or `/reload`, with an Options panel checkbox and `/gmd opener on|off` (aliases: `autostart`, `ooc`).
+- Added public `_G.GlowingMaxDpsAPI` (`ShowGlow`, `HideGlow`, `HideAll`, `IsGlowing`, `GetVersion`, `GetStyles`, `GetSettings`, `ResolveSmartColor`, `OpenOptions`) so other rotation helpers, addons, and WeakAuras can reuse all glow styles, shimmer mix, smart colors, and out-of-range detection without requiring MaxDps.
