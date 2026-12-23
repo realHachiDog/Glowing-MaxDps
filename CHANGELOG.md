@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.1.0
+
+- **Customizable Smart & Out-of-Range Colors:**
+  - Added 7 clickable color swatch buttons in Options (`Rotation`, `Proc`, `Cooldown`, `Debuff / DoT`, `Buff`, `Weapon`, `Out of Range`) opening the native WoW `ColorPickerFrame` (`SetupColorPickerAndShow` + legacy fallback).
+  - Live-updates both the embedded Options preview and active bar glows while picking, restores the previous color on Cancel, and includes a `Reset Colors` button (also reset by `Reset to Defaults`).
+  - Exposed `smartColors` in `_G.GlowingMaxDpsAPI:GetSettings()`, and `ResolveSmartColor()` / `Preview on Bars (5s)` automatically use customized colors.
+- **Performance & Anti-Hitching Optimization (~0.06% CPU):**
+  - Switched `UNIT_AURA`, `UNIT_SPELLCAST_SUCCEEDED`, `UNIT_PET`, and `UNIT_INVENTORY_CHANGED` to `RegisterUnitEvent(..., "player")` so other units never trigger unnecessary updates.
+  - Cached discovered action buttons (`knownActionButtons`) and buff/weapon button maps with `0.15s` debounced invalidation on bar/spell changes, plus a `+2.0s` post-login refresh for late-loading bar addons.
+  - Added early-exit in `UpdateMissingBuffGlows` when no buffs are missing, eliminating unconditional ~540-global action button scans every second.
+  - Skipped redundant `ShowOverlay()` calls for unchanged buff/weapon overlays, reused `activeMap[overlay]` tables in-place to cut GC pressure, cached global API lookups and memoized spell names, and tuned the fallback buff expiry ticker to `2.0s`.
+
 ## v1.0.1
 
 - Fixed **Shimmer Sweep Overlay** (and the `shimmer` style) disappearing while Out of Range — the crimson-red shimmer now continues sweeping smoothly alongside the Out-of-Range pulse instead of freezing off-screen at `alpha = 0`.

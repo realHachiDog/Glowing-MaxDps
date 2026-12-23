@@ -59,17 +59,59 @@ local WHITE_TEX          = "Interface\\Buttons\\WHITE8x8"
 local RING_BASE_SCALE    = 1.2
 local HALO_REL_SCALE     = 1.35
 
--- Exact Glowing Bars STYLE_DEFAULTS palette
-local SMART_COLORS = {
-    proc     = { 1.00, 0.12, 0.08, 1.00 }, -- Red
-    cooldown = { 1.00, 1.00, 1.00, 1.00 }, -- White
-    debuff   = { 0.65, 0.30, 1.00, 1.00 }, -- Purple
-    buff     = { 0.20, 0.55, 1.00, 1.00 }, -- Blue
-    default  = { 1.00, 0.85, 0.20, 1.00 }, -- Gold
+-- Default Glowing Bars-inspired Smart palette (customizable via Options -> Smart Colors)
+local DEFAULT_SMART_COLORS = {
+    default  = { 1.00, 0.85, 0.20 }, -- Gold (Rotation)
+    proc     = { 1.00, 0.12, 0.08 }, -- Red (Proc)
+    cooldown = { 1.00, 1.00, 1.00 }, -- White (Cooldown)
+    debuff   = { 0.65, 0.30, 1.00 }, -- Purple (Debuff / DoT)
+    buff     = { 0.20, 0.55, 1.00 }, -- Blue (Buff / Missing Self-Buff)
+    weapon   = { 1.00, 0.55, 0.10 }, -- Orange (Missing Weapon Buff)
+    oor      = { 0.95, 0.16, 0.16 }, -- Crimson Red (Out of Range)
 }
-local OOR_COLOR    = { 0.95, 0.16, 0.16 }
-local WEAPON_COLOR = { 1.00, 0.55, 0.10 } -- Orange (Glowing Bars weaponBuff)
+local SMART_COLORS = DEFAULT_SMART_COLORS
 local WEAPON_REMAIN_WARN_SEC = 30
+
+-- Cached global lookups (avoid repeated rawget(_G, ...) in hot paths)
+local issecretvalueFn           = rawget(_G, "issecretvalue")
+local canaccessvalueFn          = rawget(_G, "canaccessvalue")
+local legacyGetSpellInfo        = rawget(_G, "GetSpellInfo")
+local legacyIsSpellOverlayed    = rawget(_G, "IsSpellOverlayed")
+local legacyGetBaseCd           = rawget(_G, "GetSpellBaseCooldown")
+local legacyIsHarmful           = rawget(_G, "IsHarmfulSpell")
+local legacyIsHelpful           = rawget(_G, "IsHelpfulSpell")
+local legacyIsActionInRange     = rawget(_G, "IsActionInRange")
+local legacyIsSpellInRange      = rawget(_G, "IsSpellInRange")
+local legacyGetWeaponEnchantInfo = rawget(_G, "GetWeaponEnchantInfo")
+
+local BLIZZ_BAR_PREFIXES = {
+    "ActionButton",
+    "MultiBarBottomLeftButton",
+    "MultiBarBottomRightButton",
+    "MultiBarRightButton",
+    "MultiBarLeftButton",
+    "MultiBar5Button",
+    "MultiBar6Button",
+    "MultiBar7Button",
+    "MultiBarBottomLeftActionButton",
+    "MultiBarBottomRightActionButton",
+    "MultiBarRightActionButton",
+    "MultiBarLeftActionButton",
+    "MultiBar5ActionButton",
+    "MultiBar6ActionButton",
+    "MultiBar7ActionButton",
+}
+
+local spellNameCache      = {}
+local normalizedNameCache = {}
+local knownActionButtons  = {}
+local knownButtonsDirty   = true
+local cachedBuffButtonMap = nil
+local buffBtnCacheDirty   = true
+local cachedWeaponButtonMap = nil
+local weaponBtnCacheDirty = true
+local barRefreshTimer     = nil
+local GetButtonActionSlot
 
 local db = nil
 local allOverlays = {}
@@ -80,6 +122,48 @@ local targetMaxDps = nil
 local currentNextSpellId = nil
 local lastNextButton = nil
 local lastNextTime   = 0
+
+local function ClampColorChannel(v, fallback)
+    local n = tonumber(v)
+    if not n then return fallback end
+    if n < 0 then return 0 end
+    if n > 1 then return 1 end
+    return n
+end
+
+local function GetSmartColor(key)
+    local def = DEFAULT_SMART_COLORS[key] or DEFAULT_SMART_COLORS.default
+    local sc = db and db.smartColors
+    local c = sc and sc[key]
+    if type(c) == "table" then
+        return ClampColorChannel(c[1], def[1]), ClampColorChannel(c[2], def[2]), ClampColorChannel(c[3], def[3])
+    end
+    return def[1], def[2], def[3]
+end
+
+local function SetSmartColor(key, r, g, b)
+    if not DEFAULT_SMART_COLORS[key] then return end
+    if type(db) ~= "table" then return end
+    if type(db.smartColors) ~= "table" then db.smartColors = {} end
+    local def = DEFAULT_SMART_COLORS[key]
+    local entry = db.smartColors[key]
+    if type(entry) ~= "table" then
+        entry = {}
+        db.smartColors[key] = entry
+    end
+    entry[1] = ClampColorChannel(r, def[1])
+    entry[2] = ClampColorChannel(g, def[2])
+    entry[3] = ClampColorChannel(b, def[3])
+end
+
+local function ResetSmartColors()
+    if type(db) ~= "table" then return end
+    local out = {}
+    for k, def in pairs(DEFAULT_SMART_COLORS) do
+        out[k] = { def[1], def[2], def[3] }
+    end
+    db.smartColors = out
+end
 
 local function GetPlayerClassFile()
     if not UnitClass then return nil end
@@ -111,6 +195,19 @@ local function EnsureDB()
     local sc = tonumber(db.scale)
     if not sc or sc < 0.8 or sc > 2.0 then sc = DEFAULTS.scale end
     db.scale = sc
+    if type(db.smartColors) ~= "table" then
+        db.smartColors = {}
+    end
+    for k, def in pairs(DEFAULT_SMART_COLORS) do
+        local c = db.smartColors[k]
+        if type(c) ~= "table" then
+            db.smartColors[k] = { def[1], def[2], def[3] }
+        else
+            c[1] = ClampColorChannel(c[1], def[1])
+            c[2] = ClampColorChannel(c[2], def[2])
+            c[3] = ClampColorChannel(c[3], def[3])
+        end
+    end
     return db
 end
 
@@ -150,9 +247,8 @@ local function IsSpellProcced(spellId)
         local ok, res = pcall(C_SpellActivationOverlay.IsSpellOverlayed, spellId)
         if ok and res == true then return true end
     end
-    local fn = rawget(_G, "IsSpellOverlayed")
-    if type(fn) == "function" then
-        local ok, res = pcall(fn, spellId)
+    if type(legacyIsSpellOverlayed) == "function" then
+        local ok, res = pcall(legacyIsSpellOverlayed, spellId)
         if ok and res == true then return true end
     end
     return false
@@ -164,9 +260,8 @@ local function GetBaseCooldownMs(spellId)
         local ok, ms = pcall(C_Spell.GetSpellBaseCooldown, spellId)
         if ok and type(ms) == "number" then return ms end
     end
-    local fn = rawget(_G, "GetSpellBaseCooldown")
-    if type(fn) == "function" then
-        local ok, ms = pcall(fn, spellId)
+    if type(legacyGetBaseCd) == "function" then
+        local ok, ms = pcall(legacyGetBaseCd, spellId)
         if ok and type(ms) == "number" then return ms end
     end
     return 0
@@ -178,9 +273,8 @@ local function IsHarmful(spellId)
         local ok, res = pcall(C_Spell.IsSpellHarmful, spellId)
         if ok and res ~= nil then return res == true end
     end
-    local fn = rawget(_G, "IsHarmfulSpell")
-    if type(fn) == "function" then
-        local ok, res = pcall(fn, spellId)
+    if type(legacyIsHarmful) == "function" then
+        local ok, res = pcall(legacyIsHarmful, spellId)
         if ok and res ~= nil then return res == true end
     end
     return false
@@ -192,9 +286,8 @@ local function IsHelpful(spellId)
         local ok, res = pcall(C_Spell.IsSpellHelpful, spellId)
         if ok and res ~= nil then return res == true end
     end
-    local fn = rawget(_G, "IsHelpfulSpell")
-    if type(fn) == "function" then
-        local ok, res = pcall(fn, spellId)
+    if type(legacyIsHelpful) == "function" then
+        local ok, res = pcall(legacyIsHelpful, spellId)
         if ok and res ~= nil then return res == true end
     end
     return false
@@ -220,20 +313,21 @@ local function ResolveColor(maxDps, overlayType, color, alpha, spellId)
     local cfg = EnsureDB()
 
     if cfg.colorMode == "smart" then
-        local c = SMART_COLORS.default
+        local key = "default"
         if IsSpellProcced(spellId) then
-            c = SMART_COLORS.proc
+            key = "proc"
         elseif overlayType == "cooldown" or GetBaseCooldownMs(spellId) >= 20000 then
-            c = SMART_COLORS.cooldown
+            key = "cooldown"
         elseif IsTrackedDotOrDebuff(maxDps, spellId) then
-            c = SMART_COLORS.debuff
+            key = "debuff"
         elseif spellId and (
             (maxDps and type(maxDps.SHORT_BUFFS) == "table" and maxDps.SHORT_BUFFS[spellId]) or
             (IsHelpful(spellId) and not IsHarmful(spellId))
         ) then
-            c = SMART_COLORS.buff
+            key = "buff"
         end
-        return c[1], c[2], c[3], GLOW_ALPHA
+        local r, g, b = GetSmartColor(key)
+        return r, g, b, GLOW_ALPHA
     end
 
     -- "maxdps" mode: follow MaxDps's own colors
@@ -1132,22 +1226,25 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
         ApplyOutOfRangeVisual(overlay, targetLayer, isOor, r, g, b, a)
     end
 
-    activeMap[overlay] = {
-        button      = button,
-        id          = id,
-        overlayType = overlayType,
-        color       = color,
-        alpha       = alpha,
-        spellId     = spellId,
-        forceColor  = forceColor,
-        overrides   = overrides,
-        layer       = targetLayer,
-        r           = r,
-        g           = g,
-        b           = b,
-        a           = a,
-        isOor       = isOor,
-    }
+    local entry = activeMap[overlay]
+    if not entry then
+        entry = {}
+        activeMap[overlay] = entry
+    end
+    entry.button      = button
+    entry.id          = id
+    entry.overlayType = overlayType
+    entry.color       = color
+    entry.alpha       = alpha
+    entry.spellId     = spellId
+    entry.forceColor  = forceColor
+    entry.overrides   = overrides
+    entry.layer       = targetLayer
+    entry.r           = r
+    entry.g           = g
+    entry.b           = b
+    entry.a           = a
+    entry.isOor       = isOor
 end
 
 local function HideOverlay(button, id)
@@ -1178,6 +1275,7 @@ local UpdateMissingBuffGlows
 local UpdateMissingWeaponBuffGlows
 
 local function ClearMissingBuffGlows()
+    if next(activeBuffButtons) == nil then return end
     for btn in pairs(activeBuffButtons) do
         HideOverlay(btn, BUFF_OVERLAY_ID)
     end
@@ -1185,6 +1283,7 @@ local function ClearMissingBuffGlows()
 end
 
 local function ClearMissingWeaponBuffGlows()
+    if next(activeWeaponBuffButtons) == nil then return end
     for btn in pairs(activeWeaponBuffButtons) do
         HideOverlay(btn, WEAPON_BUFF_OVERLAY_ID)
     end
@@ -1230,17 +1329,19 @@ local function RefreshActiveOverlays()
     end
     local snapshot = {}
     for _, info in pairs(activeMap) do
-        snapshot[#snapshot + 1] = info
+        if info.id ~= BUFF_OVERLAY_ID and info.id ~= WEAPON_BUFF_OVERLAY_ID then
+            snapshot[#snapshot + 1] = info
+        end
     end
     for i = 1, #snapshot do
         local info = snapshot[i]
         ShowOverlay(info.button, info.id, info.overlayType, info.color, info.alpha, info.spellId, info.forceColor, info.overrides)
     end
     if UpdateMissingBuffGlows then
-        UpdateMissingBuffGlows()
+        UpdateMissingBuffGlows(true)
     end
     if UpdateMissingWeaponBuffGlows then
-        UpdateMissingWeaponBuffGlows()
+        UpdateMissingWeaponBuffGlows(true)
     end
 end
 
@@ -1249,14 +1350,12 @@ end
 -- ============================================================================
 local function IsSecretValue(v)
     if v == nil then return false end
-    local isSec = rawget(_G, "issecretvalue")
-    if type(isSec) == "function" then
-        local ok, res = pcall(isSec, v)
+    if type(issecretvalueFn) == "function" then
+        local ok, res = pcall(issecretvalueFn, v)
         if ok and res then return true end
     end
-    local canAcc = rawget(_G, "canaccessvalue")
-    if type(canAcc) == "function" then
-        local ok, res = pcall(canAcc, v)
+    if type(canaccessvalueFn) == "function" then
+        local ok, res = pcall(canaccessvalueFn, v)
         if ok and res == false then return true end
     end
     return false
@@ -1264,16 +1363,19 @@ end
 
 local function GetSpellNameSafe(spellId)
     if type(spellId) ~= "number" then return nil end
+    local cached = spellNameCache[spellId]
+    if cached ~= nil then return cached end
     if C_Spell and C_Spell.GetSpellName then
         local ok, name = pcall(C_Spell.GetSpellName, spellId)
         if ok and type(name) == "string" and name ~= "" and not IsSecretValue(name) then
+            spellNameCache[spellId] = name
             return name
         end
     end
-    local gsi = rawget(_G, "GetSpellInfo")
-    if type(gsi) == "function" then
-        local ok, name = pcall(gsi, spellId)
+    if type(legacyGetSpellInfo) == "function" then
+        local ok, name = pcall(legacyGetSpellInfo, spellId)
         if ok and type(name) == "string" and name ~= "" and not IsSecretValue(name) then
+            spellNameCache[spellId] = name
             return name
         end
     end
@@ -1331,14 +1433,7 @@ IsOverlayOutOfRange = function(button, spellId, id)
         if not okA or IsSecretValue(canAtk) or not canAtk then return false end
     end
 
-    local action = nil
-    if button and type(button.action) == "number" then
-        action = button.action
-    elseif button and button.GetAttribute then
-        local ok, attr = pcall(button.GetAttribute, button, "action")
-        if ok and type(attr) == "number" then action = attr end
-    end
-
+    local action = GetButtonActionSlot and GetButtonActionSlot(button) or nil
     if action then
         if C_ActionBar and C_ActionBar.IsActionInRange then
             local ok, inRange = pcall(C_ActionBar.IsActionInRange, action)
@@ -1346,9 +1441,8 @@ IsOverlayOutOfRange = function(button, spellId, id)
                 return (inRange == false or inRange == 0)
             end
         end
-        local legacy = rawget(_G, "IsActionInRange")
-        if type(legacy) == "function" then
-            local ok, inRange = pcall(legacy, action)
+        if type(legacyIsActionInRange) == "function" then
+            local ok, inRange = pcall(legacyIsActionInRange, action)
             if ok and not IsSecretValue(inRange) and inRange ~= nil then
                 return (inRange == false or inRange == 0)
             end
@@ -1363,9 +1457,8 @@ IsOverlayOutOfRange = function(button, spellId, id)
             end
         end
         local nm = GetSpellNameSafe(spellId)
-        local legacySpell = rawget(_G, "IsSpellInRange")
-        if nm and type(legacySpell) == "function" then
-            local ok, inRange = pcall(legacySpell, nm, "target")
+        if nm and type(legacyIsSpellInRange) == "function" then
+            local ok, inRange = pcall(legacyIsSpellInRange, nm, "target")
             if ok and not IsSecretValue(inRange) and inRange ~= nil then
                 return (inRange == false or inRange == 0)
             end
@@ -1379,9 +1472,10 @@ ApplyOutOfRangeVisual = function(overlay, layer, isOor, r, g, b, a)
     layer._gmdPauseToken = (layer._gmdPauseToken or 0) + 1
     local tok = layer._gmdPauseToken
     if isOor then
-        ApplyLayerColor(layer, OOR_COLOR[1], OOR_COLOR[2], OOR_COLOR[3], a or GLOW_ALPHA)
+        local orR, orG, orB = GetSmartColor("oor")
+        ApplyLayerColor(layer, orR, orG, orB, a or GLOW_ALPHA)
         if overlay.shimmerFx and overlay.shimmerFx.sheen then
-            overlay.shimmerFx.sheen:SetVertexColor(OOR_COLOR[1], OOR_COLOR[2], OOR_COLOR[3], (a or GLOW_ALPHA) * 0.85)
+            overlay.shimmerFx.sheen:SetVertexColor(orR, orG, orB, (a or GLOW_ALPHA) * 0.85)
             if overlay.shimmerFx:IsShown() and overlay.shimmerFx.group and not overlay.shimmerFx.group:IsPlaying() then
                 overlay.shimmerFx.group:Play()
             end
@@ -1468,8 +1562,12 @@ end
 
 local function NormalizeSpellName(name)
     if type(name) ~= "string" or name == "" then return nil end
+    local cached = normalizedNameCache[name]
+    if cached ~= nil then return cached end
     local base = string.match(name, "^(.-)%s*%(") or name
-    return string.lower(string.gsub(base, "^%s*(.-)%s*$", "%1"))
+    local norm = string.lower(string.gsub(base, "^%s*(.-)%s*$", "%1"))
+    normalizedNameCache[name] = norm
+    return norm
 end
 
 local CLASS_BUFF_GROUPS = {
@@ -1524,7 +1622,7 @@ local function ButtonHasActiveMaxDpsGlow(btn)
     return false
 end
 
-local function GetButtonActionSlot(btn)
+GetButtonActionSlot = function(btn)
     if not btn or type(btn) ~= "table" then return nil end
     if btn.GetPagedID then
         local ok, val = pcall(btn.GetPagedID, btn)
@@ -1551,7 +1649,42 @@ local function GetButtonActionSlot(btn)
     return nil
 end
 
-local function ScanBuffButtons()
+local function GetKnownActionButtons(force)
+    if not knownButtonsDirty and not force then
+        return knownActionButtons
+    end
+    local list = {}
+    local seen = {}
+    local function add(btn)
+        if btn and not seen[btn] and type(btn) == "table" then
+            seen[btn] = true
+            list[#list + 1] = btn
+        end
+    end
+    for p = 1, #BLIZZ_BAR_PREFIXES do
+        local prefix = BLIZZ_BAR_PREFIXES[p]
+        for i = 1, 12 do
+            add(rawget(_G, prefix .. i))
+        end
+    end
+    for i = 1, 120 do
+        add(rawget(_G, "BT4Button" .. i))
+        add(rawget(_G, "DominosActionButton" .. i))
+    end
+    for b = 1, 10 do
+        for i = 1, 12 do
+            add(rawget(_G, "ElvUI_Bar" .. b .. "Button" .. i))
+        end
+    end
+    knownActionButtons = list
+    knownButtonsDirty = false
+    return list
+end
+
+local function ScanBuffButtons(force)
+    if cachedBuffButtonMap and not buffBtnCacheDirty and not force then
+        return cachedBuffButtonMap
+    end
     local map = {} -- [normalizedSpellName] = { btn1, btn2, ... }
     local seen = {}
 
@@ -1624,44 +1757,16 @@ local function ScanBuffButtons()
         end
     end
 
-    local blizzPrefixes = {
-        "ActionButton",
-        "MultiBarBottomLeftButton",
-        "MultiBarBottomRightButton",
-        "MultiBarRightButton",
-        "MultiBarLeftButton",
-        "MultiBar5Button",
-        "MultiBar6Button",
-        "MultiBar7Button",
-        "MultiBarBottomLeftActionButton",
-        "MultiBarBottomRightActionButton",
-        "MultiBarRightActionButton",
-        "MultiBarLeftActionButton",
-        "MultiBar5ActionButton",
-        "MultiBar6ActionButton",
-        "MultiBar7ActionButton",
-    }
-    for p = 1, #blizzPrefixes do
-        local prefix = blizzPrefixes[p]
-        for i = 1, 12 do
-            inspectButton(rawget(_G, prefix .. i))
-        end
-    end
-    for i = 1, 120 do
-        inspectButton(rawget(_G, "BT4Button" .. i))
-        inspectButton(rawget(_G, "DominosActionButton" .. i))
-    end
-    for b = 1, 10 do
-        for i = 1, 12 do
-            inspectButton(rawget(_G, "ElvUI_Bar" .. b .. "Button" .. i))
-        end
+    local btns = GetKnownActionButtons(force)
+    for i = 1, #btns do
+        inspectButton(btns[i])
     end
     if targetMaxDps and type(targetMaxDps.Spells) == "table" then
-        for spId, btns in pairs(targetMaxDps.Spells) do
-            if type(spId) == "number" and type(btns) == "table" then
+        for spId, spBtns in pairs(targetMaxDps.Spells) do
+            if type(spId) == "number" and type(spBtns) == "table" then
                 local nm = GetSpellNameSafe(spId)
                 if nm then
-                    for _, btn in pairs(btns) do
+                    for _, btn in pairs(spBtns) do
                         if type(btn) == "table" and (not btn.IsShown or btn:IsShown()) then
                             recordButtonSpell(btn, nm)
                         end
@@ -1670,6 +1775,8 @@ local function ScanBuffButtons()
             end
         end
     end
+    cachedBuffButtonMap = map
+    buffBtnCacheDirty = false
     return map
 end
 
@@ -1797,7 +1904,7 @@ local function IsGroupBuffActive(grp, auras)
     return isUp
 end
 
-UpdateMissingBuffGlows = function()
+UpdateMissingBuffGlows = function(forceRedraw)
     local cfg = EnsureDB()
     if (not cfg.enabled) or (not cfg.missingBuffs) then
         ClearMissingBuffGlows()
@@ -1835,10 +1942,8 @@ UpdateMissingBuffGlows = function()
         return
     end
 
-    local buttonMap = ScanBuffButtons()
-    local desiredButtons = {}
-    local buffColor = { SMART_COLORS.buff[1], SMART_COLORS.buff[2], SMART_COLORS.buff[3], GLOW_ALPHA }
-
+    -- Check which buff groups are actually missing before scanning buttons
+    local missingGroups = nil
     for g = 1, #groups do
         local grp = groups[g]
         local condOk = true
@@ -1860,20 +1965,33 @@ UpdateMissingBuffGlows = function()
         end
 
         if condOk and not isUp then
-            for i = 1, #grp.ids do
-                local sid = grp.ids[i]
-                local nm = GetSpellNameSafe(sid)
-                local key = NormalizeSpellName(nm)
-                local btns = key and buttonMap[key]
-                if btns and #btns > 0 then
-                    for b = 1, #btns do
-                        local btn = btns[b]
-                        if not ButtonHasActiveMaxDpsGlow(btn) then
-                            desiredButtons[btn] = sid
-                        end
+            if not missingGroups then missingGroups = {} end
+            missingGroups[#missingGroups + 1] = grp
+        end
+    end
+
+    if not missingGroups then
+        ClearMissingBuffGlows()
+        return
+    end
+
+    local buttonMap = ScanBuffButtons()
+    local desiredButtons = {}
+    for m = 1, #missingGroups do
+        local grp = missingGroups[m]
+        for i = 1, #grp.ids do
+            local sid = grp.ids[i]
+            local nm = GetSpellNameSafe(sid)
+            local key = NormalizeSpellName(nm)
+            local btns = key and buttonMap[key]
+            if btns and #btns > 0 then
+                for b = 1, #btns do
+                    local btn = btns[b]
+                    if not ButtonHasActiveMaxDpsGlow(btn) then
+                        desiredButtons[btn] = sid
                     end
-                    break
                 end
+                break
             end
         end
     end
@@ -1885,9 +2003,16 @@ UpdateMissingBuffGlows = function()
         end
     end
 
+    if next(desiredButtons) == nil then return end
+    local br, bg, bb = GetSmartColor("buff")
+    local buffColor = { br, bg, bb, GLOW_ALPHA }
+
     for btn, sid in pairs(desiredButtons) do
-        ShowOverlay(btn, BUFF_OVERLAY_ID, "normal", nil, nil, sid, buffColor)
-        activeBuffButtons[btn] = true
+        local ov = btn._gmdOverlays and btn._gmdOverlays[BUFF_OVERLAY_ID]
+        if forceRedraw or activeBuffButtons[btn] ~= sid or not (ov and ov:IsShown()) then
+            ShowOverlay(btn, BUFF_OVERLAY_ID, "normal", nil, nil, sid, buffColor)
+            activeBuffButtons[btn] = sid
+        end
     end
 end
 
@@ -2038,9 +2163,8 @@ local function ReadWeaponImbueState(isOffhand)
     end
 
     -- Fallback 2: Legacy GetWeaponEnchantInfo()
-    local legacy = rawget(_G, "GetWeaponEnchantInfo")
-    if type(legacy) == "function" then
-        local ok, hasMH, mhExp, _, _, hasOH, ohExp = pcall(legacy)
+    if type(legacyGetWeaponEnchantInfo) == "function" then
+        local ok, hasMH, mhExp, _, _, hasOH, ohExp = pcall(legacyGetWeaponEnchantInfo)
         if ok then
             local has = isOffhand and hasOH or hasMH
             local exp = isOffhand and ohExp or mhExp
@@ -2075,7 +2199,10 @@ local function MatchTextTokens(text, entries)
     return nil
 end
 
-local function ScanWeaponBuffButtons(entries)
+local function ScanWeaponBuffButtons(entries, force)
+    if cachedWeaponButtonMap and not weaponBtnCacheDirty and not force then
+        return cachedWeaponButtonMap
+    end
     local bySpell = {}
     local byItem  = {}
     for i = 1, #entries do
@@ -2194,44 +2321,16 @@ local function ScanWeaponBuffButtons(entries)
         end
     end
 
-    local blizzPrefixes = {
-        "ActionButton",
-        "MultiBarBottomLeftButton",
-        "MultiBarBottomRightButton",
-        "MultiBarRightButton",
-        "MultiBarLeftButton",
-        "MultiBar5Button",
-        "MultiBar6Button",
-        "MultiBar7Button",
-        "MultiBarBottomLeftActionButton",
-        "MultiBarBottomRightActionButton",
-        "MultiBarRightActionButton",
-        "MultiBarLeftActionButton",
-        "MultiBar5ActionButton",
-        "MultiBar6ActionButton",
-        "MultiBar7ActionButton",
-    }
-    for p = 1, #blizzPrefixes do
-        local prefix = blizzPrefixes[p]
-        for i = 1, 12 do
-            inspectButton(rawget(_G, prefix .. i))
-        end
-    end
-    for i = 1, 120 do
-        inspectButton(rawget(_G, "BT4Button" .. i))
-        inspectButton(rawget(_G, "DominosActionButton" .. i))
-    end
-    for b = 1, 10 do
-        for i = 1, 12 do
-            inspectButton(rawget(_G, "ElvUI_Bar" .. b .. "Button" .. i))
-        end
+    local btns = GetKnownActionButtons(force)
+    for i = 1, #btns do
+        inspectButton(btns[i])
     end
     if targetMaxDps and type(targetMaxDps.Spells) == "table" then
-        for spId, btns in pairs(targetMaxDps.Spells) do
-            if type(spId) == "number" and type(btns) == "table" then
+        for spId, spBtns in pairs(targetMaxDps.Spells) do
+            if type(spId) == "number" and type(spBtns) == "table" then
                 local e = bySpell[spId] or MatchTextTokens(GetSpellNameSafe(spId), entries)
                 if e then
-                    for _, btn in pairs(btns) do
+                    for _, btn in pairs(spBtns) do
                         if type(btn) == "table" and (not btn.IsShown or btn:IsShown()) then
                             matched[btn] = e
                         end
@@ -2240,10 +2339,12 @@ local function ScanWeaponBuffButtons(entries)
             end
         end
     end
+    cachedWeaponButtonMap = matched
+    weaponBtnCacheDirty = false
     return matched
 end
 
-UpdateMissingWeaponBuffGlows = function()
+UpdateMissingWeaponBuffGlows = function(forceRedraw)
     local cfg = EnsureDB()
     if (not cfg.enabled) or (not cfg.weaponBuffs) then
         ClearMissingWeaponBuffGlows()
@@ -2301,11 +2402,9 @@ UpdateMissingWeaponBuffGlows = function()
 
     local matched = ScanWeaponBuffButtons(entries)
     local desiredButtons = {}
-    local wpColor = { WEAPON_COLOR[1], WEAPON_COLOR[2], WEAPON_COLOR[3], GLOW_ALPHA }
-
     for btn, entry in pairs(matched) do
         if not ButtonHasActiveMaxDpsGlow(btn) then
-            desiredButtons[btn] = (entry.spells and entry.spells[1]) or nil
+            desiredButtons[btn] = (entry.spells and entry.spells[1]) or true
         end
     end
 
@@ -2316,9 +2415,17 @@ UpdateMissingWeaponBuffGlows = function()
         end
     end
 
-    for btn, sid in pairs(desiredButtons) do
-        ShowOverlay(btn, WEAPON_BUFF_OVERLAY_ID, "normal", nil, nil, sid, wpColor)
-        activeWeaponBuffButtons[btn] = true
+    if next(desiredButtons) == nil then return end
+    local wr, wg, wb = GetSmartColor("weapon")
+    local wpColor = { wr, wg, wb, GLOW_ALPHA }
+
+    for btn, val in pairs(desiredButtons) do
+        local sid = (type(val) == "number") and val or nil
+        local ov = btn._gmdOverlays and btn._gmdOverlays[WEAPON_BUFF_OVERLAY_ID]
+        if forceRedraw or activeWeaponBuffButtons[btn] ~= val or not (ov and ov:IsShown()) then
+            ShowOverlay(btn, WEAPON_BUFF_OVERLAY_ID, "normal", nil, nil, sid, wpColor)
+            activeWeaponBuffButtons[btn] = val
+        end
     end
 end
 
@@ -2477,15 +2584,27 @@ local function GetMaxDpsStatus()
 end
 
 local PREVIEW_CYCLE = {
-    { key = "default",  label = "Rotation",   color = SMART_COLORS.default },
-    { key = "proc",     label = "Proc",       color = SMART_COLORS.proc },
-    { key = "cooldown", label = "Cooldown",   color = SMART_COLORS.cooldown },
-    { key = "debuff",   label = "Debuff/DoT", color = SMART_COLORS.debuff },
-    { key = "buff",     label = "Buff",       color = SMART_COLORS.buff },
+    { key = "default",  label = "Rotation" },
+    { key = "proc",     label = "Proc" },
+    { key = "cooldown", label = "Cooldown" },
+    { key = "debuff",   label = "Debuff/DoT" },
+    { key = "buff",     label = "Buff" },
+    { key = "weapon",   label = "Weapon" },
+    { key = "oor",      label = "Out of Range" },
 }
-local previewCycleIndex = 1
-local barPreviewTimer   = nil
-local barPreviewButtons = {}
+local SMART_COLOR_DEFS = {
+    { key = "default",  label = "Rotation" },
+    { key = "proc",     label = "Proc" },
+    { key = "cooldown", label = "Cooldown" },
+    { key = "debuff",   label = "Debuff / DoT" },
+    { key = "buff",     label = "Buff" },
+    { key = "weapon",   label = "Weapon" },
+    { key = "oor",      label = "Out of Range" },
+}
+local previewCycleIndex  = 1
+local previewOverrideKey = nil
+local barPreviewTimer    = nil
+local barPreviewButtons  = {}
 
 local function ClearBarPreview()
     if barPreviewTimer and barPreviewTimer.Cancel then
@@ -2536,15 +2655,18 @@ local function TriggerBarPreview()
         return
     end
     local g = targetMaxDps and targetMaxDps.db and targetMaxDps.db.global
-    local mdNormal = (g and type(g.highlightColor) == "table") and { g.highlightColor.r or 1, g.highlightColor.g or 0.85, g.highlightColor.b or 0.2, GLOW_ALPHA } or SMART_COLORS.default
-    local mdCD     = (g and type(g.cooldownColor) == "table")  and { g.cooldownColor.r or 1, g.cooldownColor.g or 1, g.cooldownColor.b or 1, GLOW_ALPHA } or SMART_COLORS.cooldown
+    local dr, dg, db_ = GetSmartColor("default")
+    local cr, cg, cb_ = GetSmartColor("cooldown")
+    local mdNormal = (g and type(g.highlightColor) == "table") and { g.highlightColor.r or 1, g.highlightColor.g or 0.85, g.highlightColor.b or 0.2, GLOW_ALPHA } or { dr, dg, db_, GLOW_ALPHA }
+    local mdCD     = (g and type(g.cooldownColor) == "table")  and { g.cooldownColor.r or 1, g.cooldownColor.g or 1, g.cooldownColor.b or 1, GLOW_ALPHA } or { cr, cg, cb_, GLOW_ALPHA }
 
     for i = 1, #btns do
         local btn = btns[i]
         local forceCol
         if cfg.colorMode == "smart" then
-            local p = PREVIEW_CYCLE[((i - 1) % #PREVIEW_CYCLE) + 1]
-            forceCol = { p.color[1], p.color[2], p.color[3], GLOW_ALPHA }
+            local p = PREVIEW_CYCLE[((i - 1) % 5) + 1]
+            local r, gg, b = GetSmartColor(p.key)
+            forceCol = { r, gg, b, GLOW_ALPHA }
         else
             forceCol = (i == 3) and mdCD or mdNormal
         end
@@ -2570,16 +2692,29 @@ local function RefreshEmbeddedPreview()
     end
     local forceCol
     local capText
-    if cfg.colorMode == "smart" then
+    if previewOverrideKey and DEFAULT_SMART_COLORS[previewOverrideKey] then
+        local r, g, b = GetSmartColor(previewOverrideKey)
+        local lbl = previewOverrideKey
+        for i = 1, #SMART_COLOR_DEFS do
+            if SMART_COLOR_DEFS[i].key == previewOverrideKey then
+                lbl = SMART_COLOR_DEFS[i].label
+                break
+            end
+        end
+        forceCol = { r, g, b, GLOW_ALPHA }
+        capText = "Live Preview\n|cff94A3B8(" .. lbl .. " - click)|r"
+    elseif cfg.colorMode == "smart" then
         local p = PREVIEW_CYCLE[previewCycleIndex] or PREVIEW_CYCLE[1]
-        forceCol = { p.color[1], p.color[2], p.color[3], GLOW_ALPHA }
+        local r, g, b = GetSmartColor(p.key)
+        forceCol = { r, g, b, GLOW_ALPHA }
         capText = "Live Preview\n|cff94A3B8(" .. p.label .. " - click)|r"
     else
         local g = targetMaxDps and targetMaxDps.db and targetMaxDps.db.global
         if g and type(g.highlightColor) == "table" then
             forceCol = { g.highlightColor.r or 1, g.highlightColor.g or 0.85, g.highlightColor.b or 0.2, GLOW_ALPHA }
         else
-            forceCol = { SMART_COLORS.default[1], SMART_COLORS.default[2], SMART_COLORS.default[3], GLOW_ALPHA }
+            local dr, dg, db_ = GetSmartColor("default")
+            forceCol = { dr, dg, db_, GLOW_ALPHA }
         end
         capText = "Live Preview\n|cff94A3B8(MaxDps Color)|r"
     end
@@ -2590,6 +2725,59 @@ local function RefreshEmbeddedPreview()
         ShowOverlay(btn, "_gmd_panel_preview", "normal", nil, nil, nil, forceCol)
     else
         HideOverlay(btn, "_gmd_panel_preview")
+    end
+end
+
+local function OpenSmartColorPicker(colorKey)
+    if not ColorPickerFrame or not DEFAULT_SMART_COLORS[colorKey] then return end
+    EnsureDB()
+    local prevR, prevG, prevB = GetSmartColor(colorKey)
+    previewOverrideKey = colorKey
+    RefreshEmbeddedPreview()
+
+    local function applyColor(r, g, b)
+        SetSmartColor(colorKey, r, g, b)
+        RefreshActiveOverlays()
+        if optionsPanel and optionsPanel:IsShown() then
+            if optionsPanel.colorSwatches and optionsPanel.colorSwatches[colorKey] and optionsPanel.colorSwatches[colorKey].swatch then
+                optionsPanel.colorSwatches[colorKey].swatch:SetColorTexture(GetSmartColor(colorKey))
+            end
+            RefreshEmbeddedPreview()
+        end
+    end
+
+    if ColorPickerFrame.SetupColorPickerAndShow then
+        ColorPickerFrame:SetupColorPickerAndShow({
+            r          = prevR,
+            g          = prevG,
+            b          = prevB,
+            opacity    = 1.0,
+            hasOpacity = false,
+            swatchFunc = function()
+                local r, g, b = ColorPickerFrame:GetColorRGB()
+                applyColor(r, g, b)
+            end,
+            cancelFunc = function()
+                applyColor(prevR, prevG, prevB)
+            end,
+        })
+    else
+        ColorPickerFrame:SetColorRGB(prevR, prevG, prevB)
+        ColorPickerFrame.hasOpacity = false
+        ColorPickerFrame.previousValues = { prevR, prevG, prevB }
+        ColorPickerFrame.func = function()
+            local r, g, b = ColorPickerFrame:GetColorRGB()
+            applyColor(r, g, b)
+        end
+        ColorPickerFrame.opacityFunc = nil
+        ColorPickerFrame.cancelFunc = function(restore)
+            local rr = restore and restore[1] or prevR
+            local rg = restore and restore[2] or prevG
+            local rb = restore and restore[3] or prevB
+            applyColor(rr, rg, rb)
+        end
+        ColorPickerFrame:Hide()
+        ColorPickerFrame:Show()
     end
 end
 
@@ -2664,6 +2852,14 @@ local function RefreshOptionsPanel()
         end
     end
 
+    if optionsPanel.colorSwatches then
+        for key, btn in pairs(optionsPanel.colorSwatches) do
+            if btn.swatch then
+                btn.swatch:SetColorTexture(GetSmartColor(key))
+            end
+        end
+    end
+
     if optionsPanel.scaleSlider then
         optionsPanel.scaleSlider:SetValue(cfg.scale)
     end
@@ -2717,7 +2913,7 @@ local function RegisterOptionsPanel()
 
     local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", 16, -16)
-    title:SetText("|cffE5B842Glowing MaxDps|r  |cff94A3B8v1.0.1|r")
+    title:SetText("|cffE5B842Glowing MaxDps|r  |cff94A3B8v1.1.0|r")
 
     local sub = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     sub:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -6)
@@ -2949,6 +3145,7 @@ local function RegisterOptionsPanel()
         local b = CreateOptionToggleBtn(panel, 180, 26, def.label, function()
             local cfg = EnsureDB()
             cfg.colorMode = def.id
+            previewOverrideKey = nil
             RefreshActiveOverlays()
             RefreshOptionsPanel()
         end)
@@ -2956,18 +3153,67 @@ local function RegisterOptionsPanel()
         panel.colorButtons[def.id] = b
     end
 
-    local legend = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    legend:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -386)
-    legend:SetText("Smart palette:  |cffFF1F14Proc|r  |cffFFFFFFCooldown|r  |cffA64DFFDebuff/DoT|r  |cff338CFFBuff|r  |cffFF8C1AWeapon|r  |cffFFD933Rotation|r")
+    local resetColorsBtn = CreateOptionToggleBtn(panel, 120, 26, "Reset Colors", function()
+        EnsureDB()
+        ResetSmartColors()
+        previewOverrideKey = nil
+        RefreshActiveOverlays()
+        RefreshOptionsPanel()
+        Print("Smart colors reset to defaults.")
+    end)
+    resetColorsBtn:SetPoint("TOPLEFT", panel, "TOPLEFT", 396, -352)
+
+    -- Clickable Smart & Out-of-Range color swatches (2 rows: 4 + 3)
+    panel.colorSwatches = {}
+    for i, def in ipairs(SMART_COLOR_DEFS) do
+        local col = (i - 1) % 4
+        local row = math.floor((i - 1) / 4)
+        local sb = CreateFrame("Button", nil, panel, "BackdropTemplate")
+        sb:SetSize(134, 22)
+        sb:SetPoint("TOPLEFT", panel, "TOPLEFT", 16 + col * 140, -386 - row * 28)
+        sb:SetBackdrop({
+            bgFile   = WHITE_TEX,
+            edgeFile = WHITE_TEX,
+            edgeSize = 1,
+        })
+        sb:SetBackdropColor(0.08, 0.10, 0.15, 0.92)
+        sb:SetBackdropBorderColor(0.28, 0.33, 0.42, 0.85)
+
+        local hl = sb:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetPoint("TOPLEFT", 1, -1)
+        hl:SetPoint("BOTTOMRIGHT", -1, 1)
+        hl:SetColorTexture(0.95, 0.78, 0.28, 0.14)
+
+        local border = sb:CreateTexture(nil, "ARTWORK")
+        border:SetSize(16, 16)
+        border:SetPoint("LEFT", sb, "LEFT", 4, 0)
+        border:SetColorTexture(0.0, 0.0, 0.0, 0.95)
+
+        local sw = sb:CreateTexture(nil, "OVERLAY")
+        sw:SetSize(14, 14)
+        sw:SetPoint("CENTER", border, "CENTER", 0, 0)
+        sw:SetColorTexture(GetSmartColor(def.key))
+        sb.swatch = sw
+
+        local slbl = sb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        slbl:SetPoint("LEFT", border, "RIGHT", 6, 0)
+        slbl:SetText(def.label)
+
+        local key = def.key
+        sb:SetScript("OnClick", function()
+            OpenSmartColorPicker(key)
+        end)
+        panel.colorSwatches[key] = sb
+    end
 
     -- Glow Scale slider (template-free BackdropTemplate Slider)
     local scaleLbl = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    scaleLbl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -422)
+    scaleLbl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -450)
     scaleLbl:SetText("|cffE5B842Glow Scale|r")
 
     local sl = CreateFrame("Slider", nil, panel, "BackdropTemplate")
     sl:SetSize(280, 14)
-    sl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -446)
+    sl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -474)
     sl:SetOrientation("HORIZONTAL")
     sl:SetMinMaxValues(0.80, 2.00)
     sl:SetValueStep(0.05)
@@ -3012,7 +3258,7 @@ local function RegisterOptionsPanel()
     -- Live Embedded Preview box (to the right of Glow Scale slider)
     local pBtn = CreateFrame("Button", nil, panel, "BackdropTemplate")
     pBtn:SetSize(44, 44)
-    pBtn:SetPoint("TOPLEFT", panel, "TOPLEFT", 390, -424)
+    pBtn:SetPoint("TOPLEFT", panel, "TOPLEFT", 390, -452)
     pBtn:SetBackdrop({
         bgFile   = WHITE_TEX,
         edgeFile = WHITE_TEX,
@@ -3028,6 +3274,7 @@ local function RegisterOptionsPanel()
     pBtn.iconTex = pIcon
     pBtn:SetScript("OnClick", function()
         local cfg = EnsureDB()
+        previewOverrideKey = nil
         if cfg.colorMode == "smart" then
             previewCycleIndex = (previewCycleIndex % #PREVIEW_CYCLE) + 1
         end
@@ -3045,7 +3292,7 @@ local function RegisterOptionsPanel()
     -- Reset button
     local resetBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
     resetBtn:SetSize(160, 24)
-    resetBtn:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -498)
+    resetBtn:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -526)
     resetBtn:SetText("Reset to Defaults")
     resetBtn:SetScript("OnClick", function()
         local cfg = EnsureDB()
@@ -3060,6 +3307,8 @@ local function RegisterOptionsPanel()
         cfg.weaponBuffs     = DEFAULTS.weaponBuffs
         cfg.rangeIndicator   = DEFAULTS.rangeIndicator
         cfg.forceOutOfCombat = DEFAULTS.forceOutOfCombat
+        ResetSmartColors()
+        previewOverrideKey = nil
         ApplyForceOutOfCombat(true)
         if targetMaxDps and targetMaxDps.DestroyAllOverlays then
             pcall(targetMaxDps.DestroyAllOverlays, targetMaxDps)
@@ -3077,6 +3326,7 @@ local function RegisterOptionsPanel()
 
     panel:SetScript("OnShow", RefreshOptionsPanel)
     panel:SetScript("OnHide", function()
+        previewOverrideKey = nil
         if panel.previewBtn then
             HideOverlay(panel.previewBtn, "_gmd_panel_preview")
         end
@@ -3213,7 +3463,7 @@ local function HandleSlash(msg)
         local classFile = GetPlayerClassFile()
         local inCombat = (UnitAffectingCombat and UnitAffectingCombat("player")) or false
         local auras, hasHidden = ScanPlayerAurasSafe()
-        local btnMap = ScanBuffButtons()
+        local btnMap = ScanBuffButtons(true)
         local auraCnt = (auras and auras.count) or 0
         Print(string.format("BuffsDebug: class=%s inCombat=%s hasHidden=%s readableAuras=%d cacheReady=%s", tostring(classFile), tostring(inCombat), tostring(hasHidden), auraCnt, tostring(buffCacheReady)))
         local now = GetTime()
@@ -3237,7 +3487,7 @@ local function HandleSlash(msg)
         local wEntries = classFile and CLASS_WEAPON_BUFFS[classFile] or {}
         if #wEntries > 0 then
             local mh = ReadWeaponImbueState(false)
-            local wMatch = ScanWeaponBuffButtons(wEntries)
+            local wMatch = ScanWeaponBuffButtons(wEntries, true)
             local wCnt = 0
             for _ in pairs(wMatch) do wCnt = wCnt + 1 end
             Print(string.format("  Weapon MH: equipped=%s has=%s remain=%.0fs matchedBtns=%d", tostring(mh.equipped), tostring(mh.has), mh.remainSec or 0, wCnt))
@@ -3295,20 +3545,48 @@ _G.SlashCmdList["GLOWINGMAXDPS"] = HandleSlash
 
 local buffTicker = nil
 local rangeTicker = nil
+local function ScheduleBarCacheRefresh(rebuildKnown)
+    if rebuildKnown then
+        knownButtonsDirty = true
+    end
+    buffBtnCacheDirty = true
+    weaponBtnCacheDirty = true
+    if barRefreshTimer and barRefreshTimer.Cancel then
+        pcall(barRefreshTimer.Cancel, barRefreshTimer)
+    end
+    if C_Timer and C_Timer.NewTimer then
+        barRefreshTimer = C_Timer.NewTimer(0.15, function()
+            barRefreshTimer = nil
+            UpdateMissingBuffGlows()
+            UpdateMissingWeaponBuffGlows()
+        end)
+    else
+        UpdateMissingBuffGlows()
+        UpdateMissingWeaponBuffGlows()
+    end
+end
+
 local evFrame = CreateFrame("Frame")
 evFrame:RegisterEvent("ADDON_LOADED")
 evFrame:RegisterEvent("PLAYER_LOGIN")
 evFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
 evFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
 evFrame:RegisterEvent("PLAYER_REGEN_DISABLED")
-evFrame:RegisterEvent("UNIT_AURA")
-evFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
+if evFrame.RegisterUnitEvent then
+    evFrame:RegisterUnitEvent("UNIT_AURA", "player")
+    evFrame:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
+    evFrame:RegisterUnitEvent("UNIT_PET", "player")
+    evFrame:RegisterUnitEvent("UNIT_INVENTORY_CHANGED", "player")
+else
+    evFrame:RegisterEvent("UNIT_AURA")
+    evFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
+    evFrame:RegisterEvent("UNIT_PET")
+    evFrame:RegisterEvent("UNIT_INVENTORY_CHANGED")
+end
 evFrame:RegisterEvent("ACTIONBAR_SLOT_CHANGED")
 evFrame:RegisterEvent("ACTIONBAR_PAGE_CHANGED")
 evFrame:RegisterEvent("UPDATE_BONUS_ACTIONBAR")
 evFrame:RegisterEvent("SPELLS_CHANGED")
-evFrame:RegisterEvent("UNIT_PET")
-evFrame:RegisterEvent("UNIT_INVENTORY_CHANGED")
 evFrame:RegisterEvent("PLAYER_DEAD")
 evFrame:RegisterEvent("PLAYER_ALIVE")
 evFrame:RegisterEvent("PLAYER_UNGHOST")
@@ -3338,8 +3616,18 @@ evFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3)
         RegisterOptionsPanel()
         UpdateMissingBuffGlows()
         UpdateMissingWeaponBuffGlows()
+        -- Catch late-loading action bar addons once after login
+        if C_Timer and C_Timer.After then
+            C_Timer.After(2.0, function()
+                knownButtonsDirty = true
+                buffBtnCacheDirty = true
+                weaponBtnCacheDirty = true
+                UpdateMissingBuffGlows()
+                UpdateMissingWeaponBuffGlows()
+            end)
+        end
         if not buffTicker and C_Timer and C_Timer.NewTicker then
-            buffTicker = C_Timer.NewTicker(1.0, function()
+            buffTicker = C_Timer.NewTicker(2.0, function()
                 UpdateMissingBuffGlows()
                 UpdateMissingWeaponBuffGlows()
             end)
@@ -3425,8 +3713,11 @@ evFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3)
         if arg1 == "player" then
             UpdateMissingWeaponBuffGlows()
         end
-    elseif event == "ACTIONBAR_SLOT_CHANGED" or event == "ACTIONBAR_PAGE_CHANGED" or event == "UPDATE_BONUS_ACTIONBAR"
-        or event == "SPELLS_CHANGED" or event == "PLAYER_ALIVE" or event == "PLAYER_UNGHOST" then
+    elseif event == "ACTIONBAR_SLOT_CHANGED" then
+        ScheduleBarCacheRefresh(false)
+    elseif event == "ACTIONBAR_PAGE_CHANGED" or event == "UPDATE_BONUS_ACTIONBAR" or event == "SPELLS_CHANGED" then
+        ScheduleBarCacheRefresh(true)
+    elseif event == "PLAYER_ALIVE" or event == "PLAYER_UNGHOST" then
         UpdateMissingBuffGlows()
         UpdateMissingWeaponBuffGlows()
     elseif event == "UNIT_PET" then
@@ -3457,7 +3748,7 @@ end)
 -- without requiring MaxDps to be installed.
 -- ============================================================================
 local API_VERSION   = 1
-local ADDON_VERSION = "1.0.1"
+local ADDON_VERSION = "1.1.0"
 
 local function NormalizeExtKey(key)
     if key == nil or key == "" then return "ext:default" end
@@ -3476,20 +3767,21 @@ local function ExtractColorTable(c)
 end
 
 local function ComputeSmartColor(spellId, overlayType)
-    local c = SMART_COLORS.default
+    local key = "default"
     if IsSpellProcced(spellId) then
-        c = SMART_COLORS.proc
+        key = "proc"
     elseif overlayType == "cooldown" or GetBaseCooldownMs(spellId) >= 20000 then
-        c = SMART_COLORS.cooldown
+        key = "cooldown"
     elseif IsTrackedDotOrDebuff(targetMaxDps, spellId) then
-        c = SMART_COLORS.debuff
+        key = "debuff"
     elseif spellId and (
         (targetMaxDps and type(targetMaxDps.SHORT_BUFFS) == "table" and targetMaxDps.SHORT_BUFFS[spellId]) or
         (IsHelpful(spellId) and not IsHarmful(spellId))
     ) then
-        c = SMART_COLORS.buff
+        key = "buff"
     end
-    return c[1], c[2], c[3], GLOW_ALPHA
+    local r, g, b = GetSmartColor(key)
+    return r, g, b, GLOW_ALPHA
 end
 
 local PublicAPI = {
@@ -3518,15 +3810,21 @@ end
 
 function PublicAPI:GetSettings()
     local cfg = EnsureDB()
+    local colorsCopy = {}
+    for k in pairs(DEFAULT_SMART_COLORS) do
+        local r, g, b = GetSmartColor(k)
+        colorsCopy[k] = { r, g, b }
+    end
     return {
-        enabled         = cfg.enabled,
-        style           = cfg.style,
-        scale           = cfg.scale,
-        colorMode       = cfg.colorMode,
-        startAnim       = cfg.startAnim,
-        shimmerOverlay  = cfg.shimmerOverlay,
-        enemyTargetOnly = cfg.enemyTargetOnly,
-        missingBuffs    = cfg.missingBuffs,
+        enabled          = cfg.enabled,
+        style            = cfg.style,
+        scale            = cfg.scale,
+        colorMode        = cfg.colorMode,
+        smartColors      = colorsCopy,
+        startAnim        = cfg.startAnim,
+        shimmerOverlay   = cfg.shimmerOverlay,
+        enemyTargetOnly  = cfg.enemyTargetOnly,
+        missingBuffs     = cfg.missingBuffs,
         weaponBuffs      = cfg.weaponBuffs,
         rangeIndicator   = cfg.rangeIndicator,
         forceOutOfCombat = cfg.forceOutOfCombat,

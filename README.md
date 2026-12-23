@@ -10,7 +10,7 @@ Just install it alongside MaxDps and play. It works right out of the box with ze
 
 - **10 Customizable Glow Styles** — Choose between **Circling** *(default)*, **Clean**, **Breathing**, **Classic**, **Brackets**, **Pixel**, **Ring**, **Solid**, **Starburst**, and **Shimmer**, plus adjust the glow size to fit your UI.
 - **Mixable Shimmer Overlay** — Add a sleek diagonal light sweep on top of any glow style for extra visibility.
-- **Smart Color Coding** *(or keep MaxDps's own colors)* — Instantly tell why an ability is highlighted:
+- **Smart Color Coding** *(fully customizable, or keep MaxDps's own colors)* — Instantly tell why an ability is highlighted, and click any of the **7 color swatches** (`Rotation`, `Proc`, `Cooldown`, `Debuff / DoT`, `Buff`, `Weapon`, `Out of Range`) in Options to customize it with the native color picker, live preview, and a **Reset Colors** button:
   - **Gold** — Regular rotation ability
   - **Red** — Active proc
   - **White** — Major cooldown
