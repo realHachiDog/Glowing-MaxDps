@@ -11,6 +11,7 @@ local DEFAULTS = {
     enemyTargetOnly = true,       -- Hide glows out of combat unless targeting a living enemy
     shimmerOverlay  = false,      -- Layer diagonal shimmer sweep on top of any other glow style
     missingBuffs    = true,       -- Show blue Glowing Bars-style reminders for missing self-buffs
+    weaponBuffs     = true,       -- Show orange reminders for missing weapon buffs (Spellstone, Firestone, Imbues, Poisons)
     rangeIndicator  = true,       -- Freeze & pulse red when current target is out of range
 }
 
@@ -65,7 +66,9 @@ local SMART_COLORS = {
     buff     = { 0.20, 0.55, 1.00, 1.00 }, -- Blue
     default  = { 1.00, 0.85, 0.20, 1.00 }, -- Gold
 }
-local OOR_COLOR = { 0.95, 0.16, 0.16 }
+local OOR_COLOR    = { 0.95, 0.16, 0.16 }
+local WEAPON_COLOR = { 1.00, 0.55, 0.10 } -- Orange (Glowing Bars weaponBuff)
+local WEAPON_REMAIN_WARN_SEC = 30
 
 local db = nil
 local allOverlays = {}
@@ -76,6 +79,12 @@ local targetMaxDps = nil
 local currentNextSpellId = nil
 local lastNextButton = nil
 local lastNextTime   = 0
+
+local function GetPlayerClassFile()
+    if not UnitClass then return nil end
+    local _, classFile = UnitClass("player")
+    return classFile
+end
 
 local function Print(msg)
     if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
@@ -93,6 +102,7 @@ local function EnsureDB()
     if db.enemyTargetOnly == nil then db.enemyTargetOnly = DEFAULTS.enemyTargetOnly end
     if db.shimmerOverlay == nil then db.shimmerOverlay = DEFAULTS.shimmerOverlay end
     if db.missingBuffs == nil then db.missingBuffs = DEFAULTS.missingBuffs end
+    if db.weaponBuffs == nil then db.weaponBuffs = DEFAULTS.weaponBuffs end
     if db.rangeIndicator == nil then db.rangeIndicator = DEFAULTS.rangeIndicator end
     if not VALID_STYLES[db.style] then db.style = DEFAULTS.style end
     if not VALID_COLOR_MODES[db.colorMode] then db.colorMode = DEFAULTS.colorMode end
@@ -1019,6 +1029,7 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
 
     ApplyStyleGeometry(overlay, button, style, scale)
     overlay:SetAlpha(targetLayer.isAlert and GLOW_ALPHA or 1)
+    overlay:Show()
 
     local now = GetTime()
     for _, layer in pairs(overlay.layers) do
@@ -1029,7 +1040,7 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
                 if not wasShown then
                     local sameNext = (id == "next" and button == lastNextButton and (now - lastNextTime) < 4.0)
                     local recentBlink = (overlay._lastHiddenAt ~= nil and (now - overlay._lastHiddenAt) < 1.2)
-                    local shouldFlash = cfg.startAnim and (id ~= "_gmd_missing_buff") and (not sameNext) and (not recentBlink)
+                    local shouldFlash = cfg.startAnim and (id ~= "_gmd_missing_buff") and (id ~= "_gmd_missing_weapon_buff") and (not sameNext) and (not recentBlink)
                     layer:Show()
                     StartCirclingAlert(layer, shouldFlash)
                 else
@@ -1096,7 +1107,6 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
         ApplyOutOfRangeVisual(overlay, targetLayer, isOor, r, g, b, a)
     end
 
-    overlay:Show()
     activeMap[overlay] = {
         button      = button,
         id          = id,
@@ -1135,8 +1145,11 @@ local function HideOverlay(button, id)
 end
 
 local BUFF_OVERLAY_ID = "_gmd_missing_buff"
+local WEAPON_BUFF_OVERLAY_ID = "_gmd_missing_weapon_buff"
 local activeBuffButtons = {} -- [button] = true
+local activeWeaponBuffButtons = {} -- [button] = true
 local UpdateMissingBuffGlows
+local UpdateMissingWeaponBuffGlows
 
 local function ClearMissingBuffGlows()
     for btn in pairs(activeBuffButtons) do
@@ -1145,13 +1158,20 @@ local function ClearMissingBuffGlows()
     activeBuffButtons = {}
 end
 
+local function ClearMissingWeaponBuffGlows()
+    for btn in pairs(activeWeaponBuffButtons) do
+        HideOverlay(btn, WEAPON_BUFF_OVERLAY_ID)
+    end
+    activeWeaponBuffButtons = {}
+end
+
 local function HideAllOverlays(includeBuffs)
     local now = GetTime()
     local nextActive = {}
     for i = 1, #allOverlays do
         local ov = allOverlays[i]
         local info = activeMap[ov]
-        if (not includeBuffs) and info and info.id == BUFF_OVERLAY_ID then
+        if (not includeBuffs) and info and (info.id == BUFF_OVERLAY_ID or info.id == WEAPON_BUFF_OVERLAY_ID) then
             nextActive[ov] = info
         else
             ov._lastHiddenAt = now
@@ -1171,6 +1191,7 @@ local function HideAllOverlays(includeBuffs)
     activeMap = nextActive
     if includeBuffs then
         activeBuffButtons = {}
+        activeWeaponBuffButtons = {}
     end
 end
 
@@ -1190,6 +1211,9 @@ local function RefreshActiveOverlays()
     end
     if UpdateMissingBuffGlows then
         UpdateMissingBuffGlows()
+    end
+    if UpdateMissingWeaponBuffGlows then
+        UpdateMissingWeaponBuffGlows()
     end
 end
 
@@ -1270,7 +1294,7 @@ end
 IsOverlayOutOfRange = function(button, spellId, id)
     local cfg = EnsureDB()
     if not cfg.rangeIndicator then return false end
-    if id == BUFF_OVERLAY_ID or id == "_gmd_panel_preview" or id == "_gmd_bar_preview" then
+    if id == BUFF_OVERLAY_ID or id == WEAPON_BUFF_OVERLAY_ID or id == "_gmd_panel_preview" or id == "_gmd_bar_preview" then
         return false
     end
     if not (UnitExists and UnitExists("target")) then return false end
@@ -1371,7 +1395,7 @@ UpdateOutOfRangeStates = function()
     if not cfg.enabled then return end
     if next(activeMap) == nil then return end
     for ov, info in pairs(activeMap) do
-        if info.id ~= BUFF_OVERLAY_ID and info.id ~= "_gmd_panel_preview" and info.id ~= "_gmd_bar_preview" then
+        if info.id ~= BUFF_OVERLAY_ID and info.id ~= WEAPON_BUFF_OVERLAY_ID and info.id ~= "_gmd_panel_preview" and info.id ~= "_gmd_bar_preview" then
             local oor = IsOverlayOutOfRange(info.button, info.spellId, info.id)
             if oor ~= info.isOor then
                 info.isOor = oor
@@ -1389,47 +1413,81 @@ end
 
 local CLASS_BUFF_GROUPS = {
     WARLOCK = {
-        { ids = { 706, 687 } },                                 -- Demon Armor / Demon Skin
-        { ids = { 19028 }, petOnly = true },                    -- Soul Link
-        { ids = { 5697 }, swimOnly = true },                    -- Unending Breath
+        { ids = { 706, 687 }, dur = 1800 },                                 -- Demon Armor / Demon Skin
+        { ids = { 19028 }, petOnly = true, dur = 0 },                       -- Soul Link
+        { ids = { 5697 }, swimOnly = true, dur = 600 },                     -- Unending Breath
     },
     MAGE = {
-        { ids = { 1459, 23028 } },                              -- Arcane Intellect / Brilliance
-        { ids = { 6117, 7302, 168 } },                          -- Mage / Ice / Frost Armor
+        { ids = { 1459, 23028 }, dur = 1800 },                              -- Arcane Intellect / Brilliance
+        { ids = { 6117, 7302, 168 }, dur = 1800 },                          -- Mage / Ice / Frost Armor
     },
     PRIEST = {
-        { ids = { 1243, 21562 } },                              -- Power Word: Fortitude / Prayer
-        { ids = { 588 } },                                      -- Inner Fire
-        { ids = { 14752, 27681 } },                             -- Divine Spirit / Prayer
-        { ids = { 976, 27683 } },                               -- Shadow Protection / Prayer
-        { ids = { 15473 } },                                    -- Shadowform
+        { ids = { 1243, 21562 }, dur = 1800 },                              -- Power Word: Fortitude / Prayer
+        { ids = { 588 }, dur = 600 },                                       -- Inner Fire
+        { ids = { 14752, 27681 }, dur = 1800 },                             -- Divine Spirit / Prayer
+        { ids = { 976, 27683 }, dur = 600 },                                -- Shadow Protection / Prayer
+        { ids = { 15473 }, dur = 0 },                                       -- Shadowform
     },
     DRUID = {
-        { ids = { 1126, 21849 } },                              -- Mark / Gift of the Wild
-        { ids = { 467 } },                                      -- Thorns
+        { ids = { 1126, 21849 }, dur = 1800 },                              -- Mark / Gift of the Wild
+        { ids = { 467 }, dur = 600 },                                       -- Thorns
     },
     PALADIN = {
-        { ids = { 465, 7294, 19746, 20218, 19891, 19888, 19876 } }, -- Auras
-        { ids = { 20217, 19740, 19742, 1038, 19977, 25898, 25782, 25894, 25895, 25890 } }, -- Blessings
+        { ids = { 465, 7294, 19746, 20218, 19891, 19888, 19876 }, dur = 0 }, -- Auras
+        { ids = { 20217, 19740, 19742, 1038, 19977, 25898, 25782, 25894, 25895, 25890 }, dur = 300 }, -- Blessings
     },
     SHAMAN = {
-        { ids = { 324, 408510 } },                              -- Lightning / Water Shield
+        { ids = { 324, 408510 }, dur = 600 },                               -- Lightning / Water Shield
     },
     HUNTER = {
-        { ids = { 13165, 13163, 20043, 5118, 13159, 13161 } },  -- Aspects
-        { ids = { 19506 } },                                    -- Trueshot Aura
+        { ids = { 13165, 13163, 20043, 5118, 13159, 13161 }, dur = 0 },     -- Aspects
+        { ids = { 19506 }, dur = 1800 },                                    -- Trueshot Aura
     },
     WARRIOR = {
-        { ids = { 6673 } },                                     -- Battle Shout
+        { ids = { 6673 }, dur = 120 },                                      -- Battle Shout
     },
     ROGUE = {},
 }
+
+-- Out-of-combat expirationTime cache + UNIT_SPELLCAST_SUCCEEDED in-combat tracking
+local buffExpiryByGroup = {} -- [groupIndex] = expirationTime (GetTime() clock, or math.huge)
+local buffCacheReady    = false
+local weaponExpiryMH    = 0
+local weaponExpiryOH    = 0
+local weaponCacheReady  = false
 
 local function ButtonHasActiveMaxDpsGlow(btn)
     if not btn or not btn._gmdOverlays then return false end
     local nextOv = btn._gmdOverlays["next"]
     if nextOv and nextOv:IsShown() then return true end
     return false
+end
+
+local function GetButtonActionSlot(btn)
+    if not btn or type(btn) ~= "table" then return nil end
+    if btn.GetPagedID then
+        local ok, val = pcall(btn.GetPagedID, btn)
+        if ok and not IsSecretValue(val) and type(val) == "number" and val > 0 then
+            return val
+        end
+    end
+    if btn.CalculateAction then
+        local ok, val = pcall(btn.CalculateAction, btn)
+        if ok and not IsSecretValue(val) and type(val) == "number" and val > 0 then
+            return val
+        end
+    end
+    if not IsSecretValue(btn.action) and type(btn.action) == "number" and btn.action > 0 then
+        return btn.action
+    end
+    if btn.GetAttribute then
+        local ok, val = pcall(btn.GetAttribute, btn, "action")
+        local num = ok and not IsSecretValue(val) and tonumber(val) or nil
+        if num and num > 0 then
+            return num
+        end
+    end
+    return nil
 end
 
 local function ScanBuffButtons()
@@ -1450,31 +1508,55 @@ local function ScanBuffButtons()
         list[#list + 1] = btn
     end
 
+    local function recordMacro(btn, macroRef)
+        if not macroRef or not GetMacroSpell then return end
+        local okM, mSpell = pcall(GetMacroSpell, macroRef)
+        if okM and not IsSecretValue(mSpell) then
+            if type(mSpell) == "number" then
+                local nm = GetSpellNameSafe(mSpell)
+                if nm then recordButtonSpell(btn, nm) end
+            elseif type(mSpell) == "string" and mSpell ~= "" then
+                recordButtonSpell(btn, mSpell)
+            end
+        end
+    end
+
     local function inspectButton(btn)
         if not btn or seen[btn] or type(btn) ~= "table" then return end
         seen[btn] = true
         if btn.IsShown and not btn:IsShown() then return end
 
-        local action = nil
-        if type(btn.action) == "number" then
-            action = btn.action
-        elseif btn.GetAttribute then
-            local ok, attr = pcall(btn.GetAttribute, btn, "action")
-            if ok and type(attr) == "number" then action = attr end
-        end
+        local action = GetButtonActionSlot(btn)
         if action and GetActionInfo then
             local ok, aType, aId = pcall(GetActionInfo, action)
-            if ok then
+            if ok and not IsSecretValue(aType) and not IsSecretValue(aId) then
                 if aType == "spell" and type(aId) == "number" then
                     local nm = GetSpellNameSafe(aId)
                     if nm then recordButtonSpell(btn, nm) end
-                elseif aType == "macro" and aId and GetMacroSpell then
-                    local okM, mSpell = pcall(GetMacroSpell, aId)
-                    if okM and type(mSpell) == "number" then
-                        local nm = GetSpellNameSafe(mSpell)
-                        if nm then recordButtonSpell(btn, nm) end
-                    elseif okM and type(mSpell) == "string" and mSpell ~= "" then
-                        recordButtonSpell(btn, mSpell)
+                elseif aType == "macro" and aId then
+                    recordMacro(btn, aId)
+                end
+            end
+            return
+        end
+
+        if btn.GetAttribute then
+            local okT, bType = pcall(btn.GetAttribute, btn, "type")
+            if okT and not IsSecretValue(bType) then
+                if bType == "spell" then
+                    local okS, spRef = pcall(btn.GetAttribute, btn, "spell")
+                    if okS and not IsSecretValue(spRef) then
+                        if type(spRef) == "number" then
+                            local nm = GetSpellNameSafe(spRef)
+                            if nm then recordButtonSpell(btn, nm) end
+                        elseif type(spRef) == "string" and spRef ~= "" then
+                            recordButtonSpell(btn, spRef)
+                        end
+                    end
+                elseif bType == "macro" then
+                    local okM, mRef = pcall(btn.GetAttribute, btn, "macro")
+                    if okM and not IsSecretValue(mRef) and mRef then
+                        recordMacro(btn, mRef)
                     end
                 end
             end
@@ -1490,6 +1572,13 @@ local function ScanBuffButtons()
         "MultiBar5Button",
         "MultiBar6Button",
         "MultiBar7Button",
+        "MultiBarBottomLeftActionButton",
+        "MultiBarBottomRightActionButton",
+        "MultiBarRightActionButton",
+        "MultiBarLeftActionButton",
+        "MultiBar5ActionButton",
+        "MultiBar6ActionButton",
+        "MultiBar7ActionButton",
     }
     for p = 1, #blizzPrefixes do
         local prefix = blizzPrefixes[p]
@@ -1526,51 +1615,125 @@ end
 local function ScanPlayerAurasSafe()
     local activeNames = {}
     local activeIds = {}
+    local expById = {}
+    local expByName = {}
     local hasHidden = false
+    local readableCount = 0
+
+    local function recordExp(sid, key, rawExp)
+        local exp = nil
+        if not IsSecretValue(rawExp) and type(rawExp) == "number" then
+            exp = (rawExp == 0) and math.huge or rawExp
+        end
+        if exp then
+            if sid and ((not expById[sid]) or exp > expById[sid]) then
+                expById[sid] = exp
+            end
+            if key and ((not expByName[key]) or exp > expByName[key]) then
+                expByName[key] = exp
+            end
+        end
+    end
 
     if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
         for i = 1, 60 do
             local ok, aura = pcall(C_UnitAuras.GetAuraDataByIndex, "player", i, "HELPFUL")
-            if not ok or not aura then break end
-            local sid = aura.spellId
-            local nm  = aura.name
-            local sidSec = IsSecretValue(sid)
-            local nmSec  = IsSecretValue(nm)
-            if sidSec and nmSec then
+            if not ok then
                 hasHidden = true
-                return nil, true
+                break
             end
-            if (not sidSec) and type(sid) == "number" then
-                activeIds[sid] = true
-                local resolved = GetSpellNameSafe(sid)
-                local key = NormalizeSpellName(resolved)
-                if key then activeNames[key] = true end
-            end
-            if (not nmSec) and type(nm) == "string" and nm ~= "" then
-                local key = NormalizeSpellName(nm)
-                if key then activeNames[key] = true end
+            if not aura then break end
+            if IsSecretValue(aura) or type(aura) ~= "table" then
+                hasHidden = true
+            else
+                local sid = aura.spellId
+                local nm  = aura.name
+                local rawExp = aura.expirationTime
+                local sidSec = IsSecretValue(sid)
+                local nmSec  = IsSecretValue(nm)
+                if sidSec or nmSec then
+                    hasHidden = true
+                end
+                local safeSid = ((not sidSec) and type(sid) == "number") and sid or nil
+                local key = nil
+                if safeSid then
+                    readableCount = readableCount + 1
+                    activeIds[safeSid] = true
+                    local resolved = GetSpellNameSafe(safeSid)
+                    key = NormalizeSpellName(resolved)
+                    if key then activeNames[key] = true end
+                    recordExp(safeSid, key, rawExp)
+                end
+                if (not nmSec) and type(nm) == "string" and nm ~= "" then
+                    local nKey = NormalizeSpellName(nm)
+                    if nKey then
+                        activeNames[nKey] = true
+                        recordExp(safeSid, nKey, rawExp)
+                    end
+                end
             end
         end
     elseif UnitBuff then
         for i = 1, 60 do
-            local ok, nm, _, _, _, _, _, _, _, _, sid = pcall(UnitBuff, "player", i)
-            if not ok or (nm == nil and sid == nil) then break end
+            local ok, nm, _, _, _, _, rawExp, _, _, _, sid = pcall(UnitBuff, "player", i)
+            if not ok then
+                hasHidden = true
+                break
+            end
+            if nm == nil and sid == nil then break end
             local sidSec = IsSecretValue(sid)
             local nmSec  = IsSecretValue(nm)
-            if sidSec and nmSec then
+            if sidSec or nmSec then
                 hasHidden = true
-                return nil, true
             end
-            if (not sidSec) and type(sid) == "number" then
-                activeIds[sid] = true
+            local safeSid = ((not sidSec) and type(sid) == "number") and sid or nil
+            if safeSid then
+                readableCount = readableCount + 1
+                activeIds[safeSid] = true
+                recordExp(safeSid, nil, rawExp)
             end
             if (not nmSec) and type(nm) == "string" and nm ~= "" then
-                local key = NormalizeSpellName(nm)
-                if key then activeNames[key] = true end
+                local nKey = NormalizeSpellName(nm)
+                if nKey then
+                    activeNames[nKey] = true
+                    recordExp(safeSid, nKey, rawExp)
+                end
             end
         end
     end
-    return { names = activeNames, ids = activeIds }, hasHidden
+    return { names = activeNames, ids = activeIds, expById = expById, expByName = expByName, count = readableCount }, hasHidden
+end
+
+local function GetGroupBuffExpiry(grp, auras)
+    local now = GetTime()
+    local fallbackExp = (grp.dur == 0) and math.huge or (now + (grp.dur or 600))
+    for i = 1, #grp.ids do
+        local sid = grp.ids[i]
+        if auras.ids[sid] then
+            return true, auras.expById[sid] or fallbackExp
+        end
+        local nm = GetSpellNameSafe(sid)
+        local key = NormalizeSpellName(nm)
+        if key and auras.names[key] then
+            return true, auras.expByName[key] or fallbackExp
+        end
+        if C_UnitAuras and C_UnitAuras.GetPlayerAuraBySpellID then
+            local ok, aura = pcall(C_UnitAuras.GetPlayerAuraBySpellID, sid)
+            if ok and aura ~= nil and not IsSecretValue(aura) and type(aura) == "table" then
+                local rawExp = aura.expirationTime
+                if not IsSecretValue(rawExp) and type(rawExp) == "number" then
+                    return true, (rawExp == 0) and math.huge or rawExp
+                end
+                return true, fallbackExp
+            end
+        end
+    end
+    return false, 0
+end
+
+local function IsGroupBuffActive(grp, auras)
+    local isUp = GetGroupBuffExpiry(grp, auras)
+    return isUp
 end
 
 UpdateMissingBuffGlows = function()
@@ -1588,15 +1751,25 @@ UpdateMissingBuffGlows = function()
         return
     end
 
-    local _, classFile = UnitClass and UnitClass("player")
+    local classFile = GetPlayerClassFile()
     local groups = classFile and CLASS_BUFF_GROUPS[classFile]
     if not groups or #groups == 0 then
         ClearMissingBuffGlows()
         return
     end
 
+    local now = GetTime()
+    local inCombat = (UnitAffectingCombat and UnitAffectingCombat("player")) or false
     local auras, hasHidden = ScanPlayerAurasSafe()
-    if hasHidden or not auras then
+    local trustLive = (auras ~= nil) and (not inCombat) and (not hasHidden)
+
+    if trustLive then
+        buffCacheReady = true
+        for g = 1, #groups do
+            local isUp, exp = GetGroupBuffExpiry(groups[g], auras)
+            buffExpiryByGroup[g] = isUp and exp or 0
+        end
+    elseif not buffCacheReady then
         ClearMissingBuffGlows()
         return
     end
@@ -1614,37 +1787,31 @@ UpdateMissingBuffGlows = function()
             condOk = (IsSwimming and IsSwimming()) or false
         end
 
-        if condOk then
-            local isUp = false
+        local isUp = false
+        if trustLive then
+            isUp = (buffExpiryByGroup[g] or 0) > now
+        else
+            if auras and IsGroupBuffActive(grp, auras) then
+                isUp = true
+            else
+                isUp = (buffExpiryByGroup[g] or 0) > now
+            end
+        end
+
+        if condOk and not isUp then
             for i = 1, #grp.ids do
                 local sid = grp.ids[i]
-                if auras.ids[sid] then
-                    isUp = true
-                    break
-                end
                 local nm = GetSpellNameSafe(sid)
                 local key = NormalizeSpellName(nm)
-                if key and auras.names[key] then
-                    isUp = true
-                    break
-                end
-            end
-
-            if not isUp then
-                for i = 1, #grp.ids do
-                    local sid = grp.ids[i]
-                    local nm = GetSpellNameSafe(sid)
-                    local key = NormalizeSpellName(nm)
-                    local btns = key and buttonMap[key]
-                    if btns and #btns > 0 then
-                        for b = 1, #btns do
-                            local btn = btns[b]
-                            if not ButtonHasActiveMaxDpsGlow(btn) then
-                                desiredButtons[btn] = sid
-                            end
+                local btns = key and buttonMap[key]
+                if btns and #btns > 0 then
+                    for b = 1, #btns do
+                        local btn = btns[b]
+                        if not ButtonHasActiveMaxDpsGlow(btn) then
+                            desiredButtons[btn] = sid
                         end
-                        break
                     end
+                    break
                 end
             end
         end
@@ -1660,6 +1827,437 @@ UpdateMissingBuffGlows = function()
     for btn, sid in pairs(desiredButtons) do
         ShowOverlay(btn, BUFF_OVERLAY_ID, "normal", nil, nil, sid, buffColor)
         activeBuffButtons[btn] = true
+    end
+end
+
+-- ============================================================================
+-- Missing Weapon Buff Reminders (Spellstone, Firestone, Imbues, Poisons)
+-- ============================================================================
+local CLASS_WEAPON_BUFFS = {
+    WARLOCK = {
+        {
+            key    = "Spellstone",
+            spells = { 2362, 1237152, 1237156, 1237159 },
+            items  = { 5522, 13602, 13603 },
+            match  = { "spellstone" },
+        },
+        {
+            key    = "Firestone",
+            spells = { 6366, 758, 17945, 17947, 17949 },
+            items  = { 1254, 13699, 13700, 13701 },
+            match  = { "firestone" },
+        },
+    },
+    SHAMAN = {
+        {
+            key    = "Flametongue",
+            spells = { 8024, 8027, 8030, 16339, 16341, 16342, 461634 },
+            items  = {},
+            match  = { "flametongue" },
+        },
+        {
+            key    = "Rockbiter",
+            spells = { 8017, 8018, 8019, 10399, 16314, 16315, 16316, 461635 },
+            items  = {},
+            match  = { "rockbiter" },
+        },
+        {
+            key    = "Frostbrand",
+            spells = { 8033, 8038, 10456, 16355, 16356, 461633 },
+            items  = {},
+            match  = { "frostbrand" },
+        },
+        {
+            key    = "Windfury",
+            spells = { 8232, 8235, 10486, 16362, 439431, 461636 },
+            items  = {},
+            match  = { "windfury" },
+        },
+    },
+    ROGUE = {
+        {
+            key    = "InstantPoison",
+            spells = { 8679, 8686, 8688, 11338, 11339, 11340 },
+            items  = { 6947, 6949, 6950, 8926, 8927, 8928 },
+            match  = { "instant poison" },
+        },
+        {
+            key    = "DeadlyPoison",
+            spells = { 2823, 2824, 11355, 11356, 25351 },
+            items  = { 2892, 2893, 8984, 8985, 20844 },
+            match  = { "deadly poison" },
+        },
+        {
+            key    = "WoundPoison",
+            spells = { 13219, 13225, 13226, 13227 },
+            items  = { 10918, 10920, 10921, 10922 },
+            match  = { "wound poison" },
+        },
+        {
+            key    = "CripplingPoison",
+            spells = { 3408, 11202 },
+            items  = { 3775, 3776 },
+            match  = { "crippling" },
+        },
+        {
+            key    = "MindNumbingPoison",
+            spells = { 5761, 8693, 11399 },
+            items  = { 5237, 6951, 9186 },
+            match  = { "mind-numbing", "mind numbing" },
+        },
+    },
+}
+
+local function IsWeaponEquippedInSlot(slotId)
+    if not (GetInventoryItemID) then return false end
+    local ok, itemId = pcall(GetInventoryItemID, "player", slotId)
+    if not ok or IsSecretValue(itemId) or not itemId then return false end
+    if slotId == 17 then
+        if C_Item and C_Item.GetItemInfoInstant then
+            local okI, _, _, _, _, _, classID = pcall(C_Item.GetItemInfoInstant, itemId)
+            if okI and not IsSecretValue(classID) and type(classID) == "number" then
+                return classID == 2 -- Enum.ItemClass.Weapon (skip shields / off-hand frills)
+            end
+        end
+        return false
+    end
+    return true
+end
+
+local function ReadWeaponImbueState(isOffhand)
+    local slotId = isOffhand and 17 or 16
+    if not IsWeaponEquippedInSlot(slotId) then
+        return { equipped = false, has = true, remainSec = 0 }
+    end
+
+    -- Primary WoW: Forever (16001) API separating Imbue from Temporary oils/stones
+    if C_Item and C_Item.GetWeaponEnchantInfo and Enum and Enum.WeaponSlot and Enum.ItemEnchantType then
+        local wSlot = isOffhand and Enum.WeaponSlot.OffHand or Enum.WeaponSlot.MainHand
+        local ok, list = pcall(C_Item.GetWeaponEnchantInfo, wSlot)
+        if ok and not IsSecretValue(list) and type(list) == "table" then
+            local wantedType = Enum.ItemEnchantType.Imbue
+            for i = 1, #list do
+                local entry = list[i]
+                if type(entry) == "table" then
+                    local kind = entry.enchantType
+                    local has  = entry.hasEnchant
+                    if IsSecretValue(kind) or IsSecretValue(has) then
+                        return { equipped = true, has = nil, remainSec = 0 }
+                    end
+                    if kind == wantedType and has == true then
+                        local tLeft = entry.timeLeft
+                        local rem = 999999
+                        if not IsSecretValue(tLeft) and type(tLeft) == "number" and tLeft > 0 then
+                            rem = tLeft / 1000
+                        end
+                        return { equipped = true, has = true, remainSec = rem }
+                    end
+                end
+            end
+            return { equipped = true, has = false, remainSec = 0 }
+        end
+    end
+
+    -- Fallback 1: C_PaperDollInfo.GetTemporaryEnchantmentInfo
+    if C_PaperDollInfo and C_PaperDollInfo.GetTemporaryEnchantmentInfo then
+        local ok, info = pcall(C_PaperDollInfo.GetTemporaryEnchantmentInfo, slotId)
+        if ok then
+            if info == nil then
+                return { equipped = true, has = false, remainSec = 0 }
+            end
+            if not IsSecretValue(info) and type(info) == "table" then
+                local rMs = info.remainingTimeMs
+                local rem = 999999
+                if not IsSecretValue(rMs) and type(rMs) == "number" and rMs > 0 then
+                    rem = rMs / 1000
+                end
+                return { equipped = true, has = true, remainSec = rem }
+            end
+        end
+    end
+
+    -- Fallback 2: Legacy GetWeaponEnchantInfo()
+    local legacy = rawget(_G, "GetWeaponEnchantInfo")
+    if type(legacy) == "function" then
+        local ok, hasMH, mhExp, _, _, hasOH, ohExp = pcall(legacy)
+        if ok then
+            local has = isOffhand and hasOH or hasMH
+            local exp = isOffhand and ohExp or mhExp
+            if IsSecretValue(has) then
+                return { equipped = true, has = nil, remainSec = 0 }
+            end
+            if has then
+                local rem = 999999
+                if not IsSecretValue(exp) and type(exp) == "number" and exp > 0 then
+                    rem = exp / 1000
+                end
+                return { equipped = true, has = true, remainSec = rem }
+            end
+            return { equipped = true, has = false, remainSec = 0 }
+        end
+    end
+
+    return { equipped = true, has = nil, remainSec = 0 }
+end
+
+local function MatchTextTokens(text, entries)
+    if type(text) ~= "string" or text == "" then return nil end
+    local low = string.lower(text)
+    for i = 1, #entries do
+        local entry = entries[i]
+        for j = 1, #entry.match do
+            if string.find(low, entry.match[j], 1, true) then
+                return entry
+            end
+        end
+    end
+    return nil
+end
+
+local function ScanWeaponBuffButtons(entries)
+    local bySpell = {}
+    local byItem  = {}
+    for i = 1, #entries do
+        local entry = entries[i]
+        if entry.spells then
+            for j = 1, #entry.spells do bySpell[entry.spells[j]] = entry end
+        end
+        if entry.items then
+            for j = 1, #entry.items do byItem[entry.items[j]] = entry end
+        end
+    end
+
+    local matched = {} -- [button] = entry
+    local seen = {}
+
+    local function checkMacro(btn, macroRef)
+        if not macroRef then return end
+        if GetMacroSpell then
+            local okS, sp = pcall(GetMacroSpell, macroRef)
+            if okS and not IsSecretValue(sp) then
+                if type(sp) == "number" and bySpell[sp] then
+                    matched[btn] = bySpell[sp]
+                    return
+                elseif type(sp) == "number" then
+                    local nm = GetSpellNameSafe(sp)
+                    local e = MatchTextTokens(nm, entries)
+                    if e then matched[btn] = e; return end
+                elseif type(sp) == "string" then
+                    local e = MatchTextTokens(sp, entries)
+                    if e then matched[btn] = e; return end
+                end
+            end
+        end
+        if GetMacroInfo then
+            local okI, mName, _, mBody = pcall(GetMacroInfo, macroRef)
+            if okI then
+                if not IsSecretValue(mName) then
+                    local e = MatchTextTokens(mName, entries)
+                    if e then matched[btn] = e; return end
+                end
+                if not IsSecretValue(mBody) then
+                    local e = MatchTextTokens(mBody, entries)
+                    if e then matched[btn] = e; return end
+                end
+            end
+        end
+    end
+
+    local function inspectButton(btn)
+        if not btn or seen[btn] or type(btn) ~= "table" then return end
+        seen[btn] = true
+        if btn.IsShown and not btn:IsShown() then return end
+
+        local action = GetButtonActionSlot(btn)
+        if action and GetActionInfo then
+            local ok, aType, aId = pcall(GetActionInfo, action)
+            if ok and not IsSecretValue(aType) and not IsSecretValue(aId) then
+                if aType == "spell" and type(aId) == "number" then
+                    if bySpell[aId] then
+                        matched[btn] = bySpell[aId]
+                    else
+                        local nm = GetSpellNameSafe(aId)
+                        local e = MatchTextTokens(nm, entries)
+                        if e then matched[btn] = e end
+                    end
+                elseif aType == "item" and type(aId) == "number" then
+                    if byItem[aId] then
+                        matched[btn] = byItem[aId]
+                    elseif C_Item and C_Item.GetItemNameByID then
+                        local okN, nm = pcall(C_Item.GetItemNameByID, aId)
+                        if okN and not IsSecretValue(nm) then
+                            local e = MatchTextTokens(nm, entries)
+                            if e then matched[btn] = e end
+                        end
+                    end
+                elseif aType == "macro" and aId then
+                    checkMacro(btn, aId)
+                end
+            end
+            return
+        end
+
+        if btn.GetAttribute then
+            local okT, bType = pcall(btn.GetAttribute, btn, "type")
+            if okT and not IsSecretValue(bType) then
+                if bType == "spell" then
+                    local okS, spRef = pcall(btn.GetAttribute, btn, "spell")
+                    if okS and not IsSecretValue(spRef) then
+                        if type(spRef) == "number" and bySpell[spRef] then
+                            matched[btn] = bySpell[spRef]
+                        elseif type(spRef) == "number" then
+                            local e = MatchTextTokens(GetSpellNameSafe(spRef), entries)
+                            if e then matched[btn] = e end
+                        elseif type(spRef) == "string" then
+                            local e = MatchTextTokens(spRef, entries)
+                            if e then matched[btn] = e end
+                        end
+                    end
+                elseif bType == "item" then
+                    local okI, itRef = pcall(btn.GetAttribute, btn, "item")
+                    if okI and not IsSecretValue(itRef) then
+                        if type(itRef) == "number" and byItem[itRef] then
+                            matched[btn] = byItem[itRef]
+                        elseif type(itRef) == "string" then
+                            local e = MatchTextTokens(itRef, entries)
+                            if e then matched[btn] = e end
+                        end
+                    end
+                elseif bType == "macro" then
+                    local okM, mRef = pcall(btn.GetAttribute, btn, "macro")
+                    if okM and not IsSecretValue(mRef) and mRef then
+                        checkMacro(btn, mRef)
+                    end
+                end
+            end
+        end
+    end
+
+    local blizzPrefixes = {
+        "ActionButton",
+        "MultiBarBottomLeftButton",
+        "MultiBarBottomRightButton",
+        "MultiBarRightButton",
+        "MultiBarLeftButton",
+        "MultiBar5Button",
+        "MultiBar6Button",
+        "MultiBar7Button",
+        "MultiBarBottomLeftActionButton",
+        "MultiBarBottomRightActionButton",
+        "MultiBarRightActionButton",
+        "MultiBarLeftActionButton",
+        "MultiBar5ActionButton",
+        "MultiBar6ActionButton",
+        "MultiBar7ActionButton",
+    }
+    for p = 1, #blizzPrefixes do
+        local prefix = blizzPrefixes[p]
+        for i = 1, 12 do
+            inspectButton(rawget(_G, prefix .. i))
+        end
+    end
+    for i = 1, 120 do
+        inspectButton(rawget(_G, "BT4Button" .. i))
+        inspectButton(rawget(_G, "DominosActionButton" .. i))
+    end
+    for b = 1, 10 do
+        for i = 1, 12 do
+            inspectButton(rawget(_G, "ElvUI_Bar" .. b .. "Button" .. i))
+        end
+    end
+    if targetMaxDps and type(targetMaxDps.Spells) == "table" then
+        for spId, btns in pairs(targetMaxDps.Spells) do
+            if type(spId) == "number" and type(btns) == "table" then
+                local e = bySpell[spId] or MatchTextTokens(GetSpellNameSafe(spId), entries)
+                if e then
+                    for _, btn in pairs(btns) do
+                        if type(btn) == "table" and (not btn.IsShown or btn:IsShown()) then
+                            matched[btn] = e
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return matched
+end
+
+UpdateMissingWeaponBuffGlows = function()
+    local cfg = EnsureDB()
+    if (not cfg.enabled) or (not cfg.weaponBuffs) then
+        ClearMissingWeaponBuffGlows()
+        return
+    end
+    if (UnitIsDeadOrGhost and UnitIsDeadOrGhost("player"))
+        or (UnitOnTaxi and UnitOnTaxi("player"))
+        or (IsMounted and IsMounted())
+        or (UnitInVehicle and UnitInVehicle("player"))
+    then
+        ClearMissingWeaponBuffGlows()
+        return
+    end
+
+    local classFile = GetPlayerClassFile()
+    local entries = classFile and CLASS_WEAPON_BUFFS[classFile]
+    if not entries or #entries == 0 then
+        ClearMissingWeaponBuffGlows()
+        return
+    end
+
+    local now = GetTime()
+    local mh = ReadWeaponImbueState(false)
+    local needMH = false
+    if not mh.equipped then
+        weaponExpiryMH = 0
+        needMH = false
+    elseif mh.has ~= nil then
+        weaponCacheReady = true
+        weaponExpiryMH = mh.has and (now + (mh.remainSec or 0)) or 0
+        needMH = (not mh.has) or ((mh.remainSec or 0) <= WEAPON_REMAIN_WARN_SEC)
+    elseif weaponCacheReady then
+        needMH = (weaponExpiryMH <= now + WEAPON_REMAIN_WARN_SEC)
+    end
+
+    local needOH = false
+    if classFile == "ROGUE" then
+        local oh = ReadWeaponImbueState(true)
+        if not oh.equipped then
+            weaponExpiryOH = 0
+            needOH = false
+        elseif oh.has ~= nil then
+            weaponCacheReady = true
+            weaponExpiryOH = oh.has and (now + (oh.remainSec or 0)) or 0
+            needOH = (not oh.has) or ((oh.remainSec or 0) <= WEAPON_REMAIN_WARN_SEC)
+        elseif weaponCacheReady then
+            needOH = (weaponExpiryOH <= now + WEAPON_REMAIN_WARN_SEC)
+        end
+    end
+
+    if (not needMH) and (not needOH) then
+        ClearMissingWeaponBuffGlows()
+        return
+    end
+
+    local matched = ScanWeaponBuffButtons(entries)
+    local desiredButtons = {}
+    local wpColor = { WEAPON_COLOR[1], WEAPON_COLOR[2], WEAPON_COLOR[3], GLOW_ALPHA }
+
+    for btn, entry in pairs(matched) do
+        if not ButtonHasActiveMaxDpsGlow(btn) then
+            desiredButtons[btn] = (entry.spells and entry.spells[1]) or nil
+        end
+    end
+
+    for btn in pairs(activeWeaponBuffButtons) do
+        if not desiredButtons[btn] then
+            HideOverlay(btn, WEAPON_BUFF_OVERLAY_ID)
+            activeWeaponBuffButtons[btn] = nil
+        end
+    end
+
+    for btn, sid in pairs(desiredButtons) do
+        ShowOverlay(btn, WEAPON_BUFF_OVERLAY_ID, "normal", nil, nil, sid, wpColor)
+        activeWeaponBuffButtons[btn] = true
     end
 end
 
@@ -1932,6 +2530,9 @@ local function RefreshOptionsPanel()
     if optionsPanel.missingBuffsCB then
         optionsPanel.missingBuffsCB:SetChecked(cfg.missingBuffs and true or false)
     end
+    if optionsPanel.weaponBuffsCB then
+        optionsPanel.weaponBuffsCB:SetChecked(cfg.weaponBuffs and true or false)
+    end
     if optionsPanel.rangeCB then
         optionsPanel.rangeCB:SetChecked(cfg.rangeIndicator and true or false)
     end
@@ -2163,9 +2764,30 @@ local function RegisterOptionsPanel()
     end)
     panel.enemyTargetCB = tgtCB
 
+    -- Missing weapon buff reminders checkbox (row 4)
+    local wpCB = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+    wpCB:SetSize(26, 26)
+    wpCB:SetPoint("TOPLEFT", panel, "TOPLEFT", 14, -180)
+    local wpLbl = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    wpLbl:SetPoint("LEFT", wpCB, "RIGHT", 6, 0)
+    wpLbl:SetText("Missing Weapon Buff Reminders  |cff94A3B8(Spellstone, Firestone, Imbues, Poisons)|r")
+    local wpHit = CreateFrame("Button", nil, panel)
+    wpHit:SetPoint("LEFT", wpCB, "RIGHT", 0, 0)
+    wpHit:SetSize(440, 26)
+    wpHit:SetScript("OnClick", function() wpCB:Click() end)
+    wpCB:SetScript("OnClick", function(self)
+        local cfg = EnsureDB()
+        cfg.weaponBuffs = self:GetChecked() and true or false
+        if UpdateMissingWeaponBuffGlows then
+            UpdateMissingWeaponBuffGlows()
+        end
+        RefreshOptionsPanel()
+    end)
+    panel.weaponBuffsCB = wpCB
+
     -- Glow Style section (2 rows of 5)
     local styleLbl = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    styleLbl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -198)
+    styleLbl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -226)
     styleLbl:SetText("|cffE5B842Glow Style|r")
 
     local styleDefs = {
@@ -2190,13 +2812,13 @@ local function RegisterOptionsPanel()
             RefreshActiveOverlays()
             RefreshOptionsPanel()
         end)
-        b:SetPoint("TOPLEFT", panel, "TOPLEFT", 16 + col * 112, -222 - row * 30)
+        b:SetPoint("TOPLEFT", panel, "TOPLEFT", 16 + col * 112, -250 - row * 30)
         panel.styleButtons[def.id] = b
     end
 
     -- Color Mode section
     local colorLbl = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    colorLbl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -300)
+    colorLbl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -328)
     colorLbl:SetText("|cffE5B842Color Mode|r")
 
     local colorDefs = {
@@ -2211,22 +2833,22 @@ local function RegisterOptionsPanel()
             RefreshActiveOverlays()
             RefreshOptionsPanel()
         end)
-        b:SetPoint("TOPLEFT", panel, "TOPLEFT", 16 + (i - 1) * 190, -324)
+        b:SetPoint("TOPLEFT", panel, "TOPLEFT", 16 + (i - 1) * 190, -352)
         panel.colorButtons[def.id] = b
     end
 
     local legend = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    legend:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -358)
-    legend:SetText("Smart palette:  |cffFF1F14Proc|r  |cffFFFFFFCooldown|r  |cffA64DFFDebuff/DoT|r  |cff338CFFBuff|r  |cffFFD933Rotation|r")
+    legend:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -386)
+    legend:SetText("Smart palette:  |cffFF1F14Proc|r  |cffFFFFFFCooldown|r  |cffA64DFFDebuff/DoT|r  |cff338CFFBuff|r  |cffFF8C1AWeapon|r  |cffFFD933Rotation|r")
 
     -- Glow Scale slider (template-free BackdropTemplate Slider)
     local scaleLbl = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    scaleLbl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -394)
+    scaleLbl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -422)
     scaleLbl:SetText("|cffE5B842Glow Scale|r")
 
     local sl = CreateFrame("Slider", nil, panel, "BackdropTemplate")
     sl:SetSize(280, 14)
-    sl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -418)
+    sl:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -446)
     sl:SetOrientation("HORIZONTAL")
     sl:SetMinMaxValues(0.80, 2.00)
     sl:SetValueStep(0.05)
@@ -2271,7 +2893,7 @@ local function RegisterOptionsPanel()
     -- Live Embedded Preview box (to the right of Glow Scale slider)
     local pBtn = CreateFrame("Button", nil, panel, "BackdropTemplate")
     pBtn:SetSize(44, 44)
-    pBtn:SetPoint("TOPLEFT", panel, "TOPLEFT", 390, -396)
+    pBtn:SetPoint("TOPLEFT", panel, "TOPLEFT", 390, -424)
     pBtn:SetBackdrop({
         bgFile   = WHITE_TEX,
         edgeFile = WHITE_TEX,
@@ -2304,7 +2926,7 @@ local function RegisterOptionsPanel()
     -- Reset button
     local resetBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
     resetBtn:SetSize(160, 24)
-    resetBtn:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -470)
+    resetBtn:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -498)
     resetBtn:SetText("Reset to Defaults")
     resetBtn:SetScript("OnClick", function()
         local cfg = EnsureDB()
@@ -2316,6 +2938,7 @@ local function RegisterOptionsPanel()
         cfg.enemyTargetOnly = DEFAULTS.enemyTargetOnly
         cfg.shimmerOverlay  = DEFAULTS.shimmerOverlay
         cfg.missingBuffs    = DEFAULTS.missingBuffs
+        cfg.weaponBuffs     = DEFAULTS.weaponBuffs
         cfg.rangeIndicator  = DEFAULTS.rangeIndicator
         if targetMaxDps and targetMaxDps.DestroyAllOverlays then
             pcall(targetMaxDps.DestroyAllOverlays, targetMaxDps)
@@ -2450,6 +3073,53 @@ local function HandleSlash(msg)
         else
             Print("Usage: /gmd buffs on|off (current: " .. (cfg.missingBuffs and "on" or "off") .. ")")
         end
+    elseif cmd == "weapon" then
+        if arg == "on" then
+            cfg.weaponBuffs = true
+            UpdateMissingWeaponBuffGlows()
+            RefreshOptionsPanel()
+            Print("Missing weapon buff reminders: |cff38D975ON|r")
+        elseif arg == "off" then
+            cfg.weaponBuffs = false
+            ClearMissingWeaponBuffGlows()
+            RefreshOptionsPanel()
+            Print("Missing weapon buff reminders: |cffF56565OFF|r")
+        else
+            Print("Usage: /gmd weapon on|off (current: " .. (cfg.weaponBuffs and "on" or "off") .. ")")
+        end
+    elseif cmd == "buffsdebug" then
+        local classFile = GetPlayerClassFile()
+        local inCombat = (UnitAffectingCombat and UnitAffectingCombat("player")) or false
+        local auras, hasHidden = ScanPlayerAurasSafe()
+        local btnMap = ScanBuffButtons()
+        local auraCnt = (auras and auras.count) or 0
+        Print(string.format("BuffsDebug: class=%s inCombat=%s hasHidden=%s readableAuras=%d cacheReady=%s", tostring(classFile), tostring(inCombat), tostring(hasHidden), auraCnt, tostring(buffCacheReady)))
+        local now = GetTime()
+        local groups = classFile and CLASS_BUFF_GROUPS[classFile] or {}
+        for g = 1, #groups do
+            local grp = groups[g]
+            local names, btnTotal = {}, 0
+            for i = 1, #grp.ids do
+                local nm = GetSpellNameSafe(grp.ids[i]) or tostring(grp.ids[i])
+                local key = NormalizeSpellName(nm)
+                local bc = (key and btnMap[key] and #btnMap[key]) or 0
+                btnTotal = btnTotal + bc
+                names[#names + 1] = nm .. "(" .. bc .. ")"
+            end
+            local isUp = auras and IsGroupBuffActive(grp, auras) or false
+            local cExp = buffExpiryByGroup[g] or 0
+            local cRem = (cExp == math.huge) and "perm" or (cExp > now and string.format("%.0fs", cExp - now) or "0s")
+            local stTxt = (isUp or cExp > now) and "|cff38D975UP|r" or "|cffF56565MISSING|r"
+            Print(string.format("  Group %d [%s]: %s | totalBtns=%d cache=%s", g, stTxt, table.concat(names, ", "), btnTotal, cRem))
+        end
+        local wEntries = classFile and CLASS_WEAPON_BUFFS[classFile] or {}
+        if #wEntries > 0 then
+            local mh = ReadWeaponImbueState(false)
+            local wMatch = ScanWeaponBuffButtons(wEntries)
+            local wCnt = 0
+            for _ in pairs(wMatch) do wCnt = wCnt + 1 end
+            Print(string.format("  Weapon MH: equipped=%s has=%s remain=%.0fs matchedBtns=%d", tostring(mh.equipped), tostring(mh.has), mh.remainSec or 0, wCnt))
+        end
     elseif cmd == "range" then
         if arg == "on" then
             cfg.rangeIndicator = true
@@ -2474,10 +3144,11 @@ local function HandleSlash(msg)
         local tgtTxt = cfg.enemyTargetOnly and "|cff38D975ON|r" or "|cffF56565OFF|r"
         local shimTxt = cfg.shimmerOverlay and "|cff38D975ON|r" or "|cffF56565OFF|r"
         local buffTxt = cfg.missingBuffs and "|cff38D975ON|r" or "|cffF56565OFF|r"
+        local wpTxt = cfg.weaponBuffs and "|cff38D975ON|r" or "|cffF56565OFF|r"
         local rangeTxt = cfg.rangeIndicator and "|cff38D975ON|r" or "|cffF56565OFF|r"
         local hookTxt = hooked and "|cff38D975hooked|r" or "|cffF56565not found|r"
-        Print("Status: " .. state .. " | MaxDps: " .. hookTxt .. " | Style: " .. cfg.style .. " | Color: " .. cfg.colorMode .. " | Flash: " .. flashTxt .. " | ShimmerMix: " .. shimTxt .. " | Buffs: " .. buffTxt .. " | Range: " .. rangeTxt .. " | TargetOnly: " .. tgtTxt .. " | Scale: " .. string.format("%.2f", cfg.scale))
-        Print("Commands: /gmd on | off | style <name> | color maxdps|smart | flash on|off | shimmer on|off | buffs on|off | range on|off | target on|off | scale <0.8-2.0> | preview | options")
+        Print("Status: " .. state .. " | MaxDps: " .. hookTxt .. " | Style: " .. cfg.style .. " | Color: " .. cfg.colorMode .. " | Flash: " .. flashTxt .. " | ShimmerMix: " .. shimTxt .. " | Buffs: " .. buffTxt .. " | Weapon: " .. wpTxt .. " | Range: " .. rangeTxt .. " | TargetOnly: " .. tgtTxt .. " | Scale: " .. string.format("%.2f", cfg.scale))
+        Print("Commands: /gmd on | off | style <name> | color maxdps|smart | flash on|off | shimmer on|off | buffs on|off | weapon on|off | range on|off | target on|off | scale <0.8-2.0> | preview | options")
     end
 end
 
@@ -2494,14 +3165,17 @@ evFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
 evFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
 evFrame:RegisterEvent("PLAYER_REGEN_DISABLED")
 evFrame:RegisterEvent("UNIT_AURA")
+evFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
 evFrame:RegisterEvent("ACTIONBAR_SLOT_CHANGED")
 evFrame:RegisterEvent("ACTIONBAR_PAGE_CHANGED")
 evFrame:RegisterEvent("UPDATE_BONUS_ACTIONBAR")
 evFrame:RegisterEvent("SPELLS_CHANGED")
 evFrame:RegisterEvent("UNIT_PET")
+evFrame:RegisterEvent("UNIT_INVENTORY_CHANGED")
+evFrame:RegisterEvent("PLAYER_DEAD")
 evFrame:RegisterEvent("PLAYER_ALIVE")
 evFrame:RegisterEvent("PLAYER_UNGHOST")
-evFrame:SetScript("OnEvent", function(self, event, arg1)
+evFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3)
     if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
         EnsureDB()
     elseif event == "PLAYER_LOGIN" then
@@ -2519,9 +3193,11 @@ evFrame:SetScript("OnEvent", function(self, event, arg1)
         end
         RegisterOptionsPanel()
         UpdateMissingBuffGlows()
+        UpdateMissingWeaponBuffGlows()
         if not buffTicker and C_Timer and C_Timer.NewTicker then
             buffTicker = C_Timer.NewTicker(1.0, function()
                 UpdateMissingBuffGlows()
+                UpdateMissingWeaponBuffGlows()
             end)
         end
         if not rangeTicker and C_Timer and C_Timer.NewTicker then
@@ -2534,9 +3210,81 @@ evFrame:SetScript("OnEvent", function(self, event, arg1)
         if arg1 == "player" then
             UpdateMissingBuffGlows()
         end
+    elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+        if arg1 == "player" and not IsSecretValue(arg3) and type(arg3) == "number" then
+            local classFile = GetPlayerClassFile()
+            local now = GetTime()
+            local castName = NormalizeSpellName(GetSpellNameSafe(arg3))
+            local matchedBuff = false
+            local groups = classFile and CLASS_BUFF_GROUPS[classFile]
+            if groups then
+                for g = 1, #groups do
+                    local grp = groups[g]
+                    local hit = false
+                    for i = 1, #grp.ids do
+                        local sid = grp.ids[i]
+                        if sid == arg3 then
+                            hit = true
+                            break
+                        end
+                        if castName and NormalizeSpellName(GetSpellNameSafe(sid)) == castName then
+                            hit = true
+                            break
+                        end
+                    end
+                    if hit then
+                        buffExpiryByGroup[g] = (grp.dur == 0) and math.huge or (now + (grp.dur or 600))
+                        buffCacheReady = true
+                        matchedBuff = true
+                    end
+                end
+            end
+            if matchedBuff then
+                UpdateMissingBuffGlows()
+            end
+
+            local matchedWeapon = false
+            local wEntries = classFile and CLASS_WEAPON_BUFFS[classFile]
+            if wEntries and arg3 ~= 2362 and arg3 ~= 6366 then
+                for i = 1, #wEntries do
+                    local entry = wEntries[i]
+                    local hit = false
+                    if entry.spells then
+                        for j = 1, #entry.spells do
+                            if entry.spells[j] == arg3 then hit = true; break end
+                        end
+                    end
+                    if (not hit) and castName and (not string.find(castName, "^create ")) and MatchTextTokens(castName, { entry }) then
+                        hit = true
+                    end
+                    if hit then
+                        weaponExpiryMH = now + 1800
+                        weaponCacheReady = true
+                        matchedWeapon = true
+                        break
+                    end
+                end
+            end
+            if matchedWeapon then
+                UpdateMissingWeaponBuffGlows()
+            end
+        end
+    elseif event == "PLAYER_DEAD" then
+        buffExpiryByGroup = {}
+        buffCacheReady = false
+        weaponExpiryMH = 0
+        weaponExpiryOH = 0
+        weaponCacheReady = false
+        ClearMissingBuffGlows()
+        ClearMissingWeaponBuffGlows()
+    elseif event == "UNIT_INVENTORY_CHANGED" then
+        if arg1 == "player" then
+            UpdateMissingWeaponBuffGlows()
+        end
     elseif event == "ACTIONBAR_SLOT_CHANGED" or event == "ACTIONBAR_PAGE_CHANGED" or event == "UPDATE_BONUS_ACTIONBAR"
         or event == "SPELLS_CHANGED" or event == "PLAYER_ALIVE" or event == "PLAYER_UNGHOST" then
         UpdateMissingBuffGlows()
+        UpdateMissingWeaponBuffGlows()
     elseif event == "UNIT_PET" then
         if arg1 == "player" then
             UpdateMissingBuffGlows()
@@ -2544,6 +3292,7 @@ evFrame:SetScript("OnEvent", function(self, event, arg1)
     elseif event == "PLAYER_REGEN_DISABLED" then
         ClearBarPreview()
         UpdateMissingBuffGlows()
+        UpdateMissingWeaponBuffGlows()
     elseif event == "PLAYER_TARGET_CHANGED" or event == "PLAYER_REGEN_ENABLED" then
         local cfg = EnsureDB()
         if cfg.enabled and cfg.enemyTargetOnly then
@@ -2554,5 +3303,6 @@ evFrame:SetScript("OnEvent", function(self, event, arg1)
             end
         end
         UpdateMissingBuffGlows()
+        UpdateMissingWeaponBuffGlows()
     end
 end)
