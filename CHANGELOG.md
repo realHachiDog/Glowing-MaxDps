@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.0.1
+
+- Fixed **Shimmer Sweep Overlay** (and the `shimmer` style) disappearing while Out of Range — the crimson-red shimmer now continues sweeping smoothly alongside the Out-of-Range pulse instead of freezing off-screen at `alpha = 0`.
+- Fixed a `FlipBook` sprite-sheet glitch where the first Out-of-Range target after `/reload` showed an uncropped grid of small red circles on `circling` (`ActionButtonSpellAlertTemplate`) and `clean` (`rotationhelper_ants_flipbook`): guarded `SetAtlas(LOOP_ATLAS)` to run once, suppressed `ProcStartAnim` when already Out of Range, and deferred `FlipBook` pause by 1 frame (`C_Timer.After(0)`) with a race-safe token so frame 1 is always cropped before pausing.
+
 ## v1.0.0
 
 - Initial release for WoW: Forever (`16001`).

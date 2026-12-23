@@ -361,7 +361,10 @@ local function StartCirclingAlert(alert, playStartAnim)
             alert.ProcStartFlipbook:SetShown(true)
         end
         if alert.ProcLoopFlipbook then
-            alert.ProcLoopFlipbook:SetAtlas(LOOP_ATLAS)
+            if not alert._gmdLoopAtlasSet then
+                alert.ProcLoopFlipbook:SetAtlas(LOOP_ATLAS)
+                alert._gmdLoopAtlasSet = true
+            end
             alert.ProcLoopFlipbook:SetAlpha(0)
         end
         alert.ProcStartAnim:Play()
@@ -371,7 +374,10 @@ local function StartCirclingAlert(alert, playStartAnim)
             alert.ProcStartFlipbook:SetShown(false)
         end
         if alert.ProcLoopFlipbook then
-            alert.ProcLoopFlipbook:SetAtlas(LOOP_ATLAS)
+            if not alert._gmdLoopAtlasSet then
+                alert.ProcLoopFlipbook:SetAtlas(LOOP_ATLAS)
+                alert._gmdLoopAtlasSet = true
+            end
             alert.ProcLoopFlipbook:SetAlpha(1)
             alert.ProcLoopFlipbook:Show()
         end
@@ -406,6 +412,7 @@ local function BuildCleanLayer(overlay)
         f:SetScript("OnShow", function() group:Play() end)
         f:SetScript("OnHide", function() group:Stop() end)
     end
+    f.isFlipbook = true
     f.parts = { tex }
     f.group = group
     f:Hide()
@@ -1048,6 +1055,11 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
     overlay:SetAlpha(targetLayer.isAlert and GLOW_ALPHA or 1)
     overlay:Show()
 
+    local isOor = false
+    if checkRange and IsOverlayOutOfRange then
+        isOor = IsOverlayOutOfRange(button, spellId, id)
+    end
+
     local now = GetTime()
     for _, layer in pairs(overlay.layers) do
         if layer == targetLayer then
@@ -1057,7 +1069,7 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
                 if not wasShown then
                     local sameNext = (id == "next" and button == lastNextButton and (now - lastNextTime) < 4.0)
                     local recentBlink = (overlay._lastHiddenAt ~= nil and (now - overlay._lastHiddenAt) < 1.2)
-                    local shouldFlash = allowFlash and (id ~= "_gmd_missing_buff") and (id ~= "_gmd_missing_weapon_buff") and (not sameNext) and (not recentBlink)
+                    local shouldFlash = allowFlash and (not isOor) and (id ~= "_gmd_missing_buff") and (id ~= "_gmd_missing_weapon_buff") and (not sameNext) and (not recentBlink)
                     layer:Show()
                     StartCirclingAlert(layer, shouldFlash)
                 else
@@ -1116,10 +1128,6 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
         lastNextTime = now
     end
 
-    local isOor = false
-    if checkRange and IsOverlayOutOfRange then
-        isOor = IsOverlayOutOfRange(button, spellId, id)
-    end
     if ApplyOutOfRangeVisual then
         ApplyOutOfRangeVisual(overlay, targetLayer, isOor, r, g, b, a)
     end
@@ -1368,16 +1376,49 @@ end
 
 ApplyOutOfRangeVisual = function(overlay, layer, isOor, r, g, b, a)
     if not overlay or not layer then return end
+    layer._gmdPauseToken = (layer._gmdPauseToken or 0) + 1
+    local tok = layer._gmdPauseToken
     if isOor then
         ApplyLayerColor(layer, OOR_COLOR[1], OOR_COLOR[2], OOR_COLOR[3], a or GLOW_ALPHA)
         if overlay.shimmerFx and overlay.shimmerFx.sheen then
             overlay.shimmerFx.sheen:SetVertexColor(OOR_COLOR[1], OOR_COLOR[2], OOR_COLOR[3], (a or GLOW_ALPHA) * 0.85)
-            PauseAnimGroup(overlay.shimmerFx.group)
+            if overlay.shimmerFx:IsShown() and overlay.shimmerFx.group and not overlay.shimmerFx.group:IsPlaying() then
+                overlay.shimmerFx.group:Play()
+            end
         end
         layer._gmdPaused = true
-        PauseAnimGroup(layer.group)
-        PauseAnimGroup(layer.ProcLoop)
-        PauseAnimGroup(layer.ProcStartAnim)
+        if layer.isAlert then
+            local startPlaying = layer.ProcStartAnim and layer.ProcStartAnim:IsPlaying()
+            local startShown   = layer.ProcStartFlipbook and layer.ProcStartFlipbook:IsShown()
+            local loopPlaying  = layer.ProcLoop and layer.ProcLoop:IsPlaying()
+            if startPlaying or startShown or (layer:IsShown() and not loopPlaying) then
+                StartCirclingAlert(layer, false)
+            end
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0, function()
+                    if layer._gmdPauseToken == tok and layer._gmdPaused and layer:IsShown() then
+                        PauseAnimGroup(layer.ProcLoop)
+                    end
+                end)
+            end
+        elseif layer.isFlipbook then
+            if layer:IsShown() and layer.group and not layer.group:IsPlaying() then
+                layer.group:Play()
+            end
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0, function()
+                    if layer._gmdPauseToken == tok and layer._gmdPaused and layer:IsShown() then
+                        PauseAnimGroup(layer.group)
+                    end
+                end)
+            end
+        elseif layer.sheen then
+            if layer:IsShown() and layer.group and not layer.group:IsPlaying() then
+                layer.group:Play()
+            end
+        else
+            PauseAnimGroup(layer.group)
+        end
         local oor = EnsureOorAnim(overlay)
         if oor and not oor:IsPlaying() then
             oor:Play()
@@ -2676,7 +2717,7 @@ local function RegisterOptionsPanel()
 
     local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", 16, -16)
-    title:SetText("|cffE5B842Glowing MaxDps|r  |cff94A3B8v1.0.0|r")
+    title:SetText("|cffE5B842Glowing MaxDps|r  |cff94A3B8v1.0.1|r")
 
     local sub = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     sub:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -6)
@@ -3416,7 +3457,7 @@ end)
 -- without requiring MaxDps to be installed.
 -- ============================================================================
 local API_VERSION   = 1
-local ADDON_VERSION = "1.0.0"
+local ADDON_VERSION = "1.0.1"
 
 local function NormalizeExtKey(key)
     if key == nil or key == "" then return "ext:default" end
