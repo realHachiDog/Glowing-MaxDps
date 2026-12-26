@@ -69,8 +69,20 @@ local DEFAULT_SMART_COLORS = {
     weapon   = { 1.00, 0.55, 0.10 }, -- Orange (Missing Weapon Buff)
     oor      = { 0.95, 0.16, 0.16 }, -- Crimson Red (Out of Range)
 }
-local SMART_COLORS = DEFAULT_SMART_COLORS
 local WEAPON_REMAIN_WARN_SEC = 30
+
+-- Locale-independent exclusion table for Warlock Create Spellstone / Create Firestone ranks
+local WEAPON_CREATE_SPELL_IDS = {
+    [2362]  = true, -- Create Spellstone (Rank 1)
+    [17727] = true, -- Create Greater Spellstone
+    [17728] = true, -- Create Major Spellstone
+    [28172] = true, -- Create Master Spellstone
+    [6366]  = true, -- Create Firestone (Rank 1)
+    [17951] = true, -- Create Lesser Firestone
+    [17952] = true, -- Create Greater Firestone
+    [17953] = true, -- Create Major Firestone
+    [27250] = true, -- Create Master Firestone
+}
 
 -- Cached global lookups (avoid repeated rawget(_G, ...) in hot paths)
 local issecretvalueFn           = rawget(_G, "issecretvalue")
@@ -111,7 +123,44 @@ local buffBtnCacheDirty   = true
 local cachedWeaponButtonMap = nil
 local weaponBtnCacheDirty = true
 local barRefreshTimer     = nil
+local auraRefreshTimer    = nil
 local GetButtonActionSlot
+
+local function WipeTable(t)
+    if type(wipe) == "function" then
+        wipe(t)
+        return
+    end
+    for k in pairs(t) do
+        t[k] = nil
+    end
+end
+
+local function PlayLayerAnims(layer)
+    if not layer then return end
+    if layer.groups then
+        for i = 1, #layer.groups do
+            local grp = layer.groups[i]
+            if grp and not grp:IsPlaying() then
+                grp:Play()
+            end
+        end
+    elseif layer.group and not layer.group:IsPlaying() then
+        layer.group:Play()
+    end
+end
+
+local function IsLayerAnimPlaying(layer)
+    if not layer then return false end
+    if layer.groups then
+        for i = 1, #layer.groups do
+            local grp = layer.groups[i]
+            if grp and grp:IsPlaying() then return true end
+        end
+        return false
+    end
+    return (layer.group and layer.group:IsPlaying()) and true or false
+end
 
 local db = nil
 local allOverlays = {}
@@ -597,6 +646,9 @@ local function BuildClassicLayer(overlay)
     return f
 end
 
+-- Weak-keyed alpha multiplier table (avoids injecting custom fields onto Texture objects)
+local texAlphaMult = setmetatable({}, { __mode = "k" })
+
 -- Helper: crisp 4-edge WHITE8x8 border inside parent frame
 local function CreateEdgeBorder(parent, thickness, alphaMult)
     local top = parent:CreateTexture(nil, "OVERLAY")
@@ -624,10 +676,10 @@ local function CreateEdgeBorder(parent, thickness, alphaMult)
     right:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", 0, 0)
 
     if alphaMult then
-        top._gmdAlphaMult = alphaMult
-        bot._gmdAlphaMult = alphaMult
-        left._gmdAlphaMult = alphaMult
-        right._gmdAlphaMult = alphaMult
+        texAlphaMult[top] = alphaMult
+        texAlphaMult[bot] = alphaMult
+        texAlphaMult[left] = alphaMult
+        texAlphaMult[right] = alphaMult
     end
     return top, bot, left, right
 end
@@ -783,7 +835,7 @@ local function BuildRingLayer(overlay)
     end
     halo:SetBlendMode("ADD")
     halo:SetDesaturated(true)
-    halo._gmdAlphaMult = 0.72
+    texAlphaMult[halo] = 0.72
 
     local ring = f:CreateTexture(nil, "OVERLAY")
     ring:SetAllPoints(f)
@@ -867,48 +919,67 @@ local function BuildStarburstLayer(overlay)
     s1:SetTexture(STAR_TEX)
     s1:SetBlendMode("ADD")
     s1:SetDesaturated(true)
-    s1._gmdAlphaMult = 0.85
+    texAlphaMult[s1] = 0.85
 
     local s2 = f:CreateTexture(nil, "OVERLAY")
     s2:SetAllPoints(f)
     s2:SetTexture(STAR_TEX)
     s2:SetBlendMode("ADD")
     s2:SetDesaturated(true)
-    s2._gmdAlphaMult = 0.65
+    texAlphaMult[s2] = 0.65
 
-    local group = f:CreateAnimationGroup()
-    if group then
-        local r1 = group:CreateAnimation("Rotation")
+    local gRot1 = f:CreateAnimationGroup()
+    if gRot1 then
+        local r1 = gRot1:CreateAnimation("Rotation")
         r1:SetTarget(s1)
         r1:SetDegrees(-360)
         r1:SetDuration(6.0)
+        gRot1:SetLooping("REPEAT")
+    end
 
-        local r2 = group:CreateAnimation("Rotation")
+    local gRot2 = f:CreateAnimationGroup()
+    if gRot2 then
+        local r2 = gRot2:CreateAnimation("Rotation")
         r2:SetTarget(s2)
         r2:SetDegrees(360)
         r2:SetDuration(9.0)
+        gRot2:SetLooping("REPEAT")
+    end
 
-        local aOut = group:CreateAnimation("Alpha")
+    local gPulse = f:CreateAnimationGroup()
+    if gPulse then
+        local aOut = gPulse:CreateAnimation("Alpha")
         aOut:SetOrder(1)
         aOut:SetFromAlpha(0.95)
         aOut:SetToAlpha(0.55)
         aOut:SetDuration(1.0)
         aOut:SetSmoothing("IN_OUT")
 
-        local aIn = group:CreateAnimation("Alpha")
+        local aIn = gPulse:CreateAnimation("Alpha")
         aIn:SetOrder(2)
         aIn:SetFromAlpha(0.55)
         aIn:SetToAlpha(0.95)
         aIn:SetDuration(1.0)
         aIn:SetSmoothing("IN_OUT")
 
-        group:SetLooping("REPEAT")
-        f:SetScript("OnShow", function() group:Play() end)
-        f:SetScript("OnHide", function() group:Stop() end)
+        gPulse:SetLooping("REPEAT")
+    end
+
+    local groups = {}
+    if gRot1 then groups[#groups + 1] = gRot1 end
+    if gRot2 then groups[#groups + 1] = gRot2 end
+    if gPulse then groups[#groups + 1] = gPulse end
+    if #groups > 0 then
+        f:SetScript("OnShow", function()
+            for i = 1, #groups do groups[i]:Play() end
+        end)
+        f:SetScript("OnHide", function()
+            for i = 1, #groups do groups[i]:Stop() end
+        end)
     end
 
     f.parts = { s1, s2 }
-    f.group = group
+    f.groups = groups
     f:Hide()
     return f
 end
@@ -936,7 +1007,7 @@ local function BuildShimmerLayer(overlay)
     if sheen.SetRotation then
         sheen:SetRotation(-0.45)
     end
-    sheen._gmdAlphaMult = 0.85
+    texAlphaMult[sheen] = 0.85
 
     local group = clip:CreateAnimationGroup()
     local sweep = nil
@@ -1009,7 +1080,7 @@ local function ApplyLayerColor(layer, r, g, b, a)
         for _, tex in ipairs(layer.parts) do
             if tex then
                 tex:SetDesaturated(true)
-                local mult = tex._gmdAlphaMult or 1
+                local mult = texAlphaMult[tex] or 1
                 tex:SetVertexColor(r, g, b, baseA * mult)
             end
         end
@@ -1069,7 +1140,7 @@ local function BuildShimmerFx(overlay, button)
     if sheen.SetRotation then
         sheen:SetRotation(-0.45)
     end
-    sheen._gmdAlphaMult = 0.85
+    texAlphaMult[sheen] = 0.85
 
     local group = clip:CreateAnimationGroup()
     local sweep = nil
@@ -1145,19 +1216,23 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
         r, g, b, a = ResolveColor(targetMaxDps, overlayType, color, alpha, spellId)
     end
 
-    ApplyStyleGeometry(overlay, button, style, scale)
-    overlay:SetAlpha(targetLayer.isAlert and GLOW_ALPHA or 1)
-    overlay:Show()
-
     local isOor = false
     if checkRange and IsOverlayOutOfRange then
         isOor = IsOverlayOutOfRange(button, spellId, id)
     end
 
+    ApplyStyleGeometry(overlay, button, style, scale)
+    if not (isOor and overlay.oorAnim and overlay.oorAnim:IsPlaying()) then
+        overlay:SetAlpha(targetLayer.isAlert and GLOW_ALPHA or 1)
+    end
+    overlay:Show()
+
     local now = GetTime()
     for _, layer in pairs(overlay.layers) do
         if layer == targetLayer then
-            ApplyLayerColor(layer, r, g, b, a)
+            if not isOor then
+                ApplyLayerColor(layer, r, g, b, a)
+            end
             if layer.isAlert then
                 local wasShown = layer:IsShown()
                 if not wasShown then
@@ -1166,7 +1241,7 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
                     local shouldFlash = allowFlash and (not isOor) and (id ~= "_gmd_missing_buff") and (id ~= "_gmd_missing_weapon_buff") and (not sameNext) and (not recentBlink)
                     layer:Show()
                     StartCirclingAlert(layer, shouldFlash)
-                else
+                elseif not (isOor and layer._gmdPaused) then
                     local startPlaying = layer.ProcStartAnim and layer.ProcStartAnim:IsPlaying()
                     local loopPlaying  = layer.ProcLoop and layer.ProcLoop:IsPlaying()
                     if not startPlaying and not loopPlaying then
@@ -1176,11 +1251,12 @@ local function ShowOverlay(button, id, overlayType, color, alpha, spellId, force
             else
                 if not layer:IsShown() then
                     layer:Show()
-                elseif layer.group and not layer.group:IsPlaying() then
-                    layer.group:Play()
+                elseif (not (isOor and layer._gmdPaused)) and not IsLayerAnimPlaying(layer) then
+                    PlayLayerAnims(layer)
                 end
             end
         else
+            layer._gmdPaused = false
             if layer:IsShown() then
                 layer:Hide()
             end
@@ -1290,14 +1366,16 @@ local function ClearMissingWeaponBuffGlows()
     activeWeaponBuffButtons = {}
 end
 
-local function HideAllOverlays(includeBuffs)
+local function HideAllOverlays(includeBuffs, includeExternal)
     local now = GetTime()
     local nextActive = {}
     for i = 1, #allOverlays do
         local ov = allOverlays[i]
         local info = activeMap[ov]
         local isExt = info and type(info.id) == "string" and string.sub(info.id, 1, 4) == "ext:"
-        if (not includeBuffs) and info and (info.id == BUFF_OVERLAY_ID or info.id == WEAPON_BUFF_OVERLAY_ID or isExt) then
+        local keepBuff = (not includeBuffs) and info and (info.id == BUFF_OVERLAY_ID or info.id == WEAPON_BUFF_OVERLAY_ID)
+        local keepExt  = (not includeExternal) and isExt
+        if keepBuff or keepExt then
             nextActive[ov] = info
         else
             ov._lastHiddenAt = now
@@ -1472,6 +1550,7 @@ ApplyOutOfRangeVisual = function(overlay, layer, isOor, r, g, b, a)
     layer._gmdPauseToken = (layer._gmdPauseToken or 0) + 1
     local tok = layer._gmdPauseToken
     if isOor then
+        local wasPaused = (layer._gmdPaused == true)
         local orR, orG, orB = GetSmartColor("oor")
         ApplyLayerColor(layer, orR, orG, orB, a or GLOW_ALPHA)
         if overlay.shimmerFx and overlay.shimmerFx.sheen then
@@ -1485,33 +1564,52 @@ ApplyOutOfRangeVisual = function(overlay, layer, isOor, r, g, b, a)
             local startPlaying = layer.ProcStartAnim and layer.ProcStartAnim:IsPlaying()
             local startShown   = layer.ProcStartFlipbook and layer.ProcStartFlipbook:IsShown()
             local loopPlaying  = layer.ProcLoop and layer.ProcLoop:IsPlaying()
-            if startPlaying or startShown or (layer:IsShown() and not loopPlaying) then
+            if startPlaying or startShown then
                 StartCirclingAlert(layer, false)
-            end
-            if C_Timer and C_Timer.After then
-                C_Timer.After(0, function()
-                    if layer._gmdPauseToken == tok and layer._gmdPaused and layer:IsShown() then
-                        PauseAnimGroup(layer.ProcLoop)
-                    end
-                end)
+                if C_Timer and C_Timer.After then
+                    C_Timer.After(0, function()
+                        if layer._gmdPauseToken == tok and layer._gmdPaused and layer:IsShown() then
+                            PauseAnimGroup(layer.ProcLoop)
+                        end
+                    end)
+                end
+            elseif not (wasPaused and not loopPlaying) then
+                if layer:IsShown() and not loopPlaying then
+                    StartCirclingAlert(layer, false)
+                end
+                if C_Timer and C_Timer.After then
+                    C_Timer.After(0, function()
+                        if layer._gmdPauseToken == tok and layer._gmdPaused and layer:IsShown() then
+                            PauseAnimGroup(layer.ProcLoop)
+                        end
+                    end)
+                end
             end
         elseif layer.isFlipbook then
-            if layer:IsShown() and layer.group and not layer.group:IsPlaying() then
-                layer.group:Play()
-            end
-            if C_Timer and C_Timer.After then
-                C_Timer.After(0, function()
-                    if layer._gmdPauseToken == tok and layer._gmdPaused and layer:IsShown() then
-                        PauseAnimGroup(layer.group)
-                    end
-                end)
+            if not (wasPaused and layer.group and not layer.group:IsPlaying()) then
+                if layer:IsShown() and layer.group and not layer.group:IsPlaying() then
+                    layer.group:Play()
+                end
+                if C_Timer and C_Timer.After then
+                    C_Timer.After(0, function()
+                        if layer._gmdPauseToken == tok and layer._gmdPaused and layer:IsShown() then
+                            PauseAnimGroup(layer.group)
+                        end
+                    end)
+                end
             end
         elseif layer.sheen then
-            if layer:IsShown() and layer.group and not layer.group:IsPlaying() then
-                layer.group:Play()
+            if layer:IsShown() then
+                PlayLayerAnims(layer)
             end
         else
-            PauseAnimGroup(layer.group)
+            if layer.groups then
+                for i = 1, #layer.groups do
+                    PauseAnimGroup(layer.groups[i])
+                end
+            else
+                PauseAnimGroup(layer.group)
+            end
         end
         local oor = EnsureOorAnim(overlay)
         if oor and not oor:IsPlaying() then
@@ -1532,8 +1630,8 @@ ApplyOutOfRangeVisual = function(overlay, layer, isOor, r, g, b, a)
                     StartCirclingAlert(layer, false)
                 end
             end
-        elseif layer.group and layer:IsShown() and not layer.group:IsPlaying() then
-            layer.group:Play()
+        elseif layer:IsShown() then
+            PlayLayerAnims(layer)
         end
         if overlay.shimmerFx and overlay.shimmerFx:IsShown() then
             overlay.shimmerFx.sheen:SetVertexColor(r, g, b, (a or GLOW_ALPHA) * 0.85)
@@ -1546,15 +1644,17 @@ end
 
 UpdateOutOfRangeStates = function()
     local cfg = EnsureDB()
-    if not cfg.enabled then return end
     if next(activeMap) == nil then return end
     for ov, info in pairs(activeMap) do
-        local skipRange = info.overrides and info.overrides.rangeCheck == false
-        if (not skipRange) and info.id ~= BUFF_OVERLAY_ID and info.id ~= WEAPON_BUFF_OVERLAY_ID and info.id ~= "_gmd_panel_preview" and info.id ~= "_gmd_bar_preview" then
-            local oor = IsOverlayOutOfRange(info.button, info.spellId, info.id)
-            if oor ~= info.isOor then
-                info.isOor = oor
-                ApplyOutOfRangeVisual(ov, info.layer, oor, info.r, info.g, info.b, info.a)
+        local isExt = type(info.id) == "string" and string.sub(info.id, 1, 4) == "ext:"
+        if cfg.enabled or isExt then
+            local skipRange = info.overrides and info.overrides.rangeCheck == false
+            if (not skipRange) and info.id ~= BUFF_OVERLAY_ID and info.id ~= WEAPON_BUFF_OVERLAY_ID and info.id ~= "_gmd_panel_preview" and info.id ~= "_gmd_bar_preview" then
+                local oor = IsOverlayOutOfRange(info.button, info.spellId, info.id)
+                if oor ~= info.isOor then
+                    info.isOor = oor
+                    ApplyOutOfRangeVisual(ov, info.layer, oor, info.r, info.g, info.b, info.a)
+                end
             end
         end
     end
@@ -1617,8 +1717,15 @@ local weaponCacheReady  = false
 
 local function ButtonHasActiveMaxDpsGlow(btn)
     if not btn or not btn._gmdOverlays then return false end
-    local nextOv = btn._gmdOverlays["next"]
-    if nextOv and nextOv:IsShown() then return true end
+    for k, ov in pairs(btn._gmdOverlays) do
+        if k ~= BUFF_OVERLAY_ID and k ~= WEAPON_BUFF_OVERLAY_ID and k ~= "_gmd_panel_preview" and k ~= "_gmd_bar_preview" then
+            if not (type(k) == "string" and string.sub(k, 1, 4) == "ext:") then
+                if ov and ov:IsShown() then
+                    return true
+                end
+            end
+        end
+    end
     return false
 end
 
@@ -1780,11 +1887,27 @@ local function ScanBuffButtons(force)
     return map
 end
 
+local auraNamesScratch     = {}
+local auraIdsScratch       = {}
+local auraExpByIdScratch   = {}
+local auraExpByNameScratch = {}
+local auraScanResult       = {
+    names     = auraNamesScratch,
+    ids       = auraIdsScratch,
+    expById   = auraExpByIdScratch,
+    expByName = auraExpByNameScratch,
+    count     = 0,
+}
+
 local function ScanPlayerAurasSafe()
-    local activeNames = {}
-    local activeIds = {}
-    local expById = {}
-    local expByName = {}
+    WipeTable(auraNamesScratch)
+    WipeTable(auraIdsScratch)
+    WipeTable(auraExpByIdScratch)
+    WipeTable(auraExpByNameScratch)
+    local activeNames = auraNamesScratch
+    local activeIds = auraIdsScratch
+    local expById = auraExpByIdScratch
+    local expByName = auraExpByNameScratch
     local hasHidden = false
     local readableCount = 0
 
@@ -1841,9 +1964,10 @@ local function ScanPlayerAurasSafe()
                 end
             end
         end
-    elseif UnitBuff then
+    elseif rawget(_G, "UnitBuff") then
+        local legacyUnitBuff = rawget(_G, "UnitBuff")
         for i = 1, 60 do
-            local ok, nm, _, _, _, _, rawExp, _, _, _, sid = pcall(UnitBuff, "player", i)
+            local ok, nm, _, _, _, _, rawExp, _, _, _, sid = pcall(legacyUnitBuff, "player", i)
             if not ok then
                 hasHidden = true
                 break
@@ -1869,7 +1993,8 @@ local function ScanPlayerAurasSafe()
             end
         end
     end
-    return { names = activeNames, ids = activeIds, expById = expById, expByName = expByName, count = readableCount }, hasHidden
+    auraScanResult.count = readableCount
+    return auraScanResult, hasHidden
 end
 
 local function GetGroupBuffExpiry(grp, auras)
@@ -2023,12 +2148,14 @@ local CLASS_WEAPON_BUFFS = {
     WARLOCK = {
         {
             key    = "Spellstone",
+            dur    = 1800,
             spells = { 2362, 1237152, 1237156, 1237159 },
             items  = { 5522, 13602, 13603 },
             match  = { "spellstone" },
         },
         {
             key    = "Firestone",
+            dur    = 1800,
             spells = { 6366, 758, 17945, 17947, 17949 },
             items  = { 1254, 13699, 13700, 13701 },
             match  = { "firestone" },
@@ -2037,24 +2164,28 @@ local CLASS_WEAPON_BUFFS = {
     SHAMAN = {
         {
             key    = "Flametongue",
+            dur    = 1800,
             spells = { 8024, 8027, 8030, 16339, 16341, 16342, 461634 },
             items  = {},
             match  = { "flametongue" },
         },
         {
             key    = "Rockbiter",
+            dur    = 1800,
             spells = { 8017, 8018, 8019, 10399, 16314, 16315, 16316, 461635 },
             items  = {},
             match  = { "rockbiter" },
         },
         {
             key    = "Frostbrand",
+            dur    = 1800,
             spells = { 8033, 8038, 10456, 16355, 16356, 461633 },
             items  = {},
             match  = { "frostbrand" },
         },
         {
             key    = "Windfury",
+            dur    = 1800,
             spells = { 8232, 8235, 10486, 16362, 439431, 461636 },
             items  = {},
             match  = { "windfury" },
@@ -2063,30 +2194,35 @@ local CLASS_WEAPON_BUFFS = {
     ROGUE = {
         {
             key    = "InstantPoison",
+            dur    = 1800,
             spells = { 8679, 8686, 8688, 11338, 11339, 11340 },
             items  = { 6947, 6949, 6950, 8926, 8927, 8928 },
             match  = { "instant poison" },
         },
         {
             key    = "DeadlyPoison",
+            dur    = 1800,
             spells = { 2823, 2824, 11355, 11356, 25351 },
             items  = { 2892, 2893, 8984, 8985, 20844 },
             match  = { "deadly poison" },
         },
         {
             key    = "WoundPoison",
+            dur    = 1800,
             spells = { 13219, 13225, 13226, 13227 },
             items  = { 10918, 10920, 10921, 10922 },
             match  = { "wound poison" },
         },
         {
             key    = "CripplingPoison",
+            dur    = 1800,
             spells = { 3408, 11202 },
             items  = { 3775, 3776 },
             match  = { "crippling" },
         },
         {
             key    = "MindNumbingPoison",
+            dur    = 1800,
             spells = { 5761, 8693, 11399 },
             items  = { 5237, 6951, 9186 },
             match  = { "mind-numbing", "mind numbing" },
@@ -2185,15 +2321,23 @@ local function ReadWeaponImbueState(isOffhand)
     return { equipped = true, has = nil, remainSec = 0 }
 end
 
+local function MatchEntryTokens(text, entry)
+    if type(text) ~= "string" or text == "" or not entry or not entry.match then return false end
+    local low = string.lower(text)
+    for j = 1, #entry.match do
+        if string.find(low, entry.match[j], 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
 local function MatchTextTokens(text, entries)
     if type(text) ~= "string" or text == "" then return nil end
-    local low = string.lower(text)
     for i = 1, #entries do
         local entry = entries[i]
-        for j = 1, #entry.match do
-            if string.find(low, entry.match[j], 1, true) then
-                return entry
-            end
+        if MatchEntryTokens(text, entry) then
+            return entry
         end
     end
     return nil
@@ -2479,6 +2623,14 @@ local function HookMaxDps()
             HideOverlay(button, id)
             return
         end
+        if activeBuffButtons[button] then
+            HideOverlay(button, BUFF_OVERLAY_ID)
+            activeBuffButtons[button] = nil
+        end
+        if activeWeaponBuffButtons[button] then
+            HideOverlay(button, WEAPON_BUFF_OVERLAY_ID)
+            activeWeaponBuffButtons[button] = nil
+        end
         local spellId = ResolveSpellId(button, id)
         ShowOverlay(button, id, overlayType, color, alpha, spellId)
     end
@@ -2548,9 +2700,12 @@ local function GetMaxDpsStatus()
     if C_AddOns and C_AddOns.DoesAddOnExist then
         local ok, res = pcall(C_AddOns.DoesAddOnExist, "MaxDps")
         if ok then exists = res end
-    elseif GetAddOnInfo then
-        local ok, name = pcall(GetAddOnInfo, "MaxDps")
-        if ok then exists = (name ~= nil) end
+    else
+        local legacyGetAddOnInfo = rawget(_G, "GetAddOnInfo")
+        if legacyGetAddOnInfo then
+            local ok, name = pcall(legacyGetAddOnInfo, "MaxDps")
+            if ok then exists = (name ~= nil) end
+        end
     end
     if exists == false then return "missing" end
 
@@ -2564,10 +2719,13 @@ local function GetMaxDpsStatus()
             local ok2, st2 = pcall(C_AddOns.GetAddOnEnableState, player, "MaxDps")
             if ok2 and type(st2) == "number" then enableState = st2 end
         end
-    elseif GetAddOnEnableState then
-        local player = UnitName and UnitName("player") or nil
-        local ok, st = pcall(GetAddOnEnableState, player, "MaxDps")
-        if ok and type(st) == "number" then enableState = st end
+    else
+        local legacyGetAddOnEnableState = rawget(_G, "GetAddOnEnableState")
+        if legacyGetAddOnEnableState then
+            local player = UnitName and UnitName("player") or nil
+            local ok, st = pcall(legacyGetAddOnEnableState, player, "MaxDps")
+            if ok and type(st) == "number" then enableState = st end
+        end
     end
     if enableState == 0 then return "disabled" end
 
@@ -2575,9 +2733,12 @@ local function GetMaxDpsStatus()
     if C_AddOns and C_AddOns.IsAddOnLoaded then
         local ok, res = pcall(C_AddOns.IsAddOnLoaded, "MaxDps")
         if ok then loaded = (res == true) end
-    elseif IsAddOnLoaded then
-        local ok, res = pcall(IsAddOnLoaded, "MaxDps")
-        if ok then loaded = (res == true) end
+    else
+        local legacyIsAddOnLoaded = rawget(_G, "IsAddOnLoaded")
+        if legacyIsAddOnLoaded then
+            local ok, res = pcall(legacyIsAddOnLoaded, "MaxDps")
+            if ok then loaded = (res == true) end
+        end
     end
     if exists == nil and not loaded then return "missing" end
     return "unloaded"
@@ -2692,7 +2853,9 @@ local function RefreshEmbeddedPreview()
     end
     local forceCol
     local capText
+    local previewKey = nil
     if previewOverrideKey and DEFAULT_SMART_COLORS[previewOverrideKey] then
+        previewKey = previewOverrideKey
         local r, g, b = GetSmartColor(previewOverrideKey)
         local lbl = previewOverrideKey
         for i = 1, #SMART_COLOR_DEFS do
@@ -2705,6 +2868,7 @@ local function RefreshEmbeddedPreview()
         capText = "Live Preview\n|cff94A3B8(" .. lbl .. " - click)|r"
     elseif cfg.colorMode == "smart" then
         local p = PREVIEW_CYCLE[previewCycleIndex] or PREVIEW_CYCLE[1]
+        previewKey = p.key
         local r, g, b = GetSmartColor(p.key)
         forceCol = { r, g, b, GLOW_ALPHA }
         capText = "Live Preview\n|cff94A3B8(" .. p.label .. " - click)|r"
@@ -2723,6 +2887,11 @@ local function RefreshEmbeddedPreview()
     end
     if cfg.enabled then
         ShowOverlay(btn, "_gmd_panel_preview", "normal", nil, nil, nil, forceCol)
+        local ov = btn._gmdOverlays and btn._gmdOverlays["_gmd_panel_preview"]
+        local info = ov and activeMap[ov]
+        if ov and info and ApplyOutOfRangeVisual then
+            ApplyOutOfRangeVisual(ov, info.layer, previewKey == "oor", info.r, info.g, info.b, info.a)
+        end
     else
         HideOverlay(btn, "_gmd_panel_preview")
     end
@@ -2762,7 +2931,10 @@ local function OpenSmartColorPicker(colorKey)
             end,
         })
     else
-        ColorPickerFrame:SetColorRGB(prevR, prevG, prevB)
+        local setColorRGB = rawget(ColorPickerFrame, "SetColorRGB")
+        if setColorRGB then
+            setColorRGB(ColorPickerFrame, prevR, prevG, prevB)
+        end
         ColorPickerFrame.hasOpacity = false
         ColorPickerFrame.previousValues = { prevR, prevG, prevB }
         ColorPickerFrame.func = function()
@@ -2899,9 +3071,12 @@ end
 local function OpenOptionsPanel()
     if _G.Settings and _G.Settings.OpenToCategory and blizzCategoryID then
         pcall(_G.Settings.OpenToCategory, blizzCategoryID)
-    elseif _G.InterfaceOptionsFrame_OpenToCategory and optionsPanel then
-        pcall(_G.InterfaceOptionsFrame_OpenToCategory, optionsPanel)
-        pcall(_G.InterfaceOptionsFrame_OpenToCategory, optionsPanel)
+    else
+        local openLegacy = rawget(_G, "InterfaceOptionsFrame_OpenToCategory")
+        if openLegacy and optionsPanel then
+            pcall(openLegacy, optionsPanel)
+            pcall(openLegacy, optionsPanel)
+        end
     end
 end
 
@@ -2913,7 +3088,7 @@ local function RegisterOptionsPanel()
 
     local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", 16, -16)
-    title:SetText("|cffE5B842Glowing MaxDps|r  |cff94A3B8v1.1.0|r")
+    title:SetText("|cffE5B842Glowing MaxDps|r  |cff94A3B8v1.1.1|r")
 
     local sub = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     sub:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -6)
@@ -3338,8 +3513,11 @@ local function RegisterOptionsPanel()
         category.ID = "GlowingMaxDps"
         _G.Settings.RegisterAddOnCategory(category)
         blizzCategoryID = category:GetID()
-    elseif _G.InterfaceOptions_AddCategory then
-        _G.InterfaceOptions_AddCategory(panel)
+    else
+        local addLegacy = rawget(_G, "InterfaceOptions_AddCategory")
+        if addLegacy then
+            addLegacy(panel)
+        end
     end
 end
 
@@ -3545,6 +3723,18 @@ _G.SlashCmdList["GLOWINGMAXDPS"] = HandleSlash
 
 local buffTicker = nil
 local rangeTicker = nil
+local function ScheduleAuraRefresh()
+    if auraRefreshTimer then return end
+    if C_Timer and C_Timer.NewTimer then
+        auraRefreshTimer = C_Timer.NewTimer(0.15, function()
+            auraRefreshTimer = nil
+            UpdateMissingBuffGlows()
+        end)
+    else
+        UpdateMissingBuffGlows()
+    end
+end
+
 local function ScheduleBarCacheRefresh(rebuildKnown)
     if rebuildKnown then
         knownButtonsDirty = true
@@ -3640,7 +3830,7 @@ evFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3)
         self:UnregisterEvent("PLAYER_LOGIN")
     elseif event == "UNIT_AURA" then
         if arg1 == "player" then
-            UpdateMissingBuffGlows()
+            ScheduleAuraRefresh()
         end
     elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
         if arg1 == "player" and not IsSecretValue(arg3) and type(arg3) == "number" then
@@ -3677,7 +3867,7 @@ evFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3)
 
             local matchedWeapon = false
             local wEntries = classFile and CLASS_WEAPON_BUFFS[classFile]
-            if wEntries and arg3 ~= 2362 and arg3 ~= 6366 then
+            if wEntries and not WEAPON_CREATE_SPELL_IDS[arg3] then
                 for i = 1, #wEntries do
                     local entry = wEntries[i]
                     local hit = false
@@ -3686,11 +3876,19 @@ evFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3)
                             if entry.spells[j] == arg3 then hit = true; break end
                         end
                     end
-                    if (not hit) and castName and (not string.find(castName, "^create ")) and MatchTextTokens(castName, { entry }) then
+                    if (not hit) and castName and (not string.find(castName, "^create ")) and MatchEntryTokens(castName, entry) then
                         hit = true
                     end
                     if hit then
-                        weaponExpiryMH = now + 1800
+                        local dur = entry.dur or 1800
+                        if classFile == "ROGUE" and IsWeaponEquippedInSlot(17)
+                            and weaponExpiryMH > now + WEAPON_REMAIN_WARN_SEC
+                            and weaponExpiryOH <= weaponExpiryMH
+                        then
+                            weaponExpiryOH = now + dur
+                        else
+                            weaponExpiryMH = now + dur
+                        end
                         weaponCacheReady = true
                         matchedWeapon = true
                         break
@@ -3748,7 +3946,7 @@ end)
 -- without requiring MaxDps to be installed.
 -- ============================================================================
 local API_VERSION   = 1
-local ADDON_VERSION = "1.1.0"
+local ADDON_VERSION = "1.1.1"
 
 local function NormalizeExtKey(key)
     if key == nil or key == "" then return "ext:default" end

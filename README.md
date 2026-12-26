@@ -4,6 +4,8 @@ Give **[MaxDps Rotation Helper](https://www.curseforge.com/wow/addons/maxdps-rot
 
 Just install it alongside MaxDps and play. It works right out of the box with zero extra libraries and never modifies MaxDps's own files.
 
+**[Download on CurseForge](https://www.curseforge.com/wow/addons/glowing-maxdps)** • **[Join our Discord](https://discord.gg/VtCWJR33hV)**
+
 ---
 
 ## Features

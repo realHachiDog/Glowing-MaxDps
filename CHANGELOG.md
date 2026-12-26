@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.1
+
+- **Starburst Animation Fix:** Split `BuildStarburstLayer` into 3 independent `AnimationGroup`s (`6s` rotation, `9s` counter-rotation, `2s` alpha pulse) so animations loop smoothly without stalling on shared `Order` boundaries.
+- **Out-of-Range Stability & Zero-Alloc Guard:** Prevented 1-frame flicker and redundant `C_Timer.After(0)` closure allocations when MaxDps refreshes glows on an already-paused Out-of-Range button.
+- **In-Combat Weapon Buff Tracking:** Separated Rogue Main-Hand / Off-Hand expiry timers, added per-imbue duration metadata (`dur`), and replaced English-only `"^create "` filtering with a locale-independent `WEAPON_CREATE_SPELL_IDS` exclusion table.
+- **Missing Buff Overlap & Instant Transition:** `ButtonHasActiveMaxDpsGlow` now checks all active MaxDps overlay IDs (not just `"next"`), and `md.Glow` immediately hides missing-buff / weapon-buff reminders on the same button.
+- **Raid Performance (`UNIT_AURA`):** Added `0.15s` debounce to `UNIT_AURA` aura scans and reused wiped scratch tables in `ScanPlayerAurasSafe()`.
+- **Live Preview, Public API & Cleanups:** Options Live Preview now plays the actual paused + pulsing Out-of-Range effect on the `oor` cycle; external `ext:` PublicAPI glows keep working (including OOR range tracking) even when `/gmd off` disables MaxDps skinning; reset `_gmdPaused` flag on style switches; cleaned up dead code/temp tables and cleared all Ketho WoW API / LuaLS warnings (`0 errors / 0 warnings`).
+
 ## v1.1.0
 
 - **Customizable Smart & Out-of-Range Colors:**
